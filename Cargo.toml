@@ -13,7 +13,7 @@ categories = ["command-line-utilities", "graphics", "rendering"]
 exclude = ["tests/"]
 
 [dependencies]
-asset-importer = { version = "0.8.0", features = ["bytemuck", "glam", "prebuilt", "static-link"] }
+asset-importer = { version = "0.9.0", features = ["bytemuck", "glam", "prebuilt", "static-link"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 clap = { version = "4.6.7", features = ["derive"] }
 crossterm = "0.29.0"
@@ -24,7 +24,7 @@ pollster = "1.0.1"
 profiling = "1.0.18"
 signal-hook = "0.4.5"
 spin_sleep = "1.3.3"
-termblit = "0.1.0"
+termblit = "0.2.0"
 tracy-client = { version = "=0.18.4", default-features = false, optional = true }
 # tracy-client 0.18.4 and tracy-client-sys 0.28.0 bundle Tracy 0.13.1, matching
 # the 0.13 viewer. Newer releases use the incompatible Tracy 0.14 protocol.
