@@ -3,7 +3,7 @@
 ## Requirements
 
 - [Rust](https://rustup.rs/)
-- A GPU with Vulkan drivers
+- A GPU with Vulkan drivers. Without one, as over SSH, in containers or on CI, dcat uses a slower software renderer instead. Windows has one built in, and on Linux it's Mesa's lavapipe (`mesa-vulkan-drivers` on Debian and Ubuntu)
 - On Linux, zlib (`zlib1g-dev` on Debian and Ubuntu)
 
 ## Build

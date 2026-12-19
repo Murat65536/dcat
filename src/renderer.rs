@@ -7,16 +7,16 @@ use wgpu::{
     BindGroupLayoutEntry, BindingType, BlendComponent, BlendFactor, BlendOperation, BlendState,
     Buffer, BufferBindingType, BufferDescriptor, BufferUsages, COPY_BYTES_PER_ROW_ALIGNMENT, Color,
     ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompareFunction, DepthBiasState,
-    DepthStencilState, Device, DeviceDescriptor, Extent3d, Features, FragmentState, Instance,
-    InstanceDescriptor, LoadOp, MapMode, MultisampleState, Operations, Origin3d, PipelineLayout,
-    PipelineLayoutDescriptor, PollType, PolygonMode, PowerPreference, PrimitiveState, Queue,
-    RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
-    RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions, SamplerBindingType,
-    ShaderModule, ShaderStages, StencilState, StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor, TextureDimension,
-    TextureFormat, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
-    TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexState, VertexStepMode,
-    include_wgsl,
+    DepthStencilState, Device, DeviceDescriptor, DeviceType, Extent3d, Features, FragmentState,
+    Instance, InstanceDescriptor, LoadOp, MapMode, MultisampleState, Operations, Origin3d,
+    PipelineLayout, PipelineLayoutDescriptor, PollType, PolygonMode, PowerPreference,
+    PrimitiveState, Queue, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
+    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions,
+    SamplerBindingType, ShaderModule, ShaderStages, StencilState, StoreOp, TexelCopyBufferInfo,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
+    TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexState,
+    VertexStepMode, include_wgsl,
     util::{BufferInitDescriptor, DeviceExt},
     vertex_attr_array,
 };
@@ -145,7 +145,22 @@ impl Renderer {
                 power_preference: PowerPreference::HighPerformance,
                 ..Default::default()
             })
-            .await?;
+            .await
+            // wgpu already falls back to a software renderer when there is no
+            // GPU, so this means neither was found
+            .map_err(|error| {
+                format!(
+                    "{error}. Without a GPU, dcat needs a software renderer, \
+                     such as Mesa's lavapipe (mesa-vulkan-drivers on Debian and Ubuntu)"
+                )
+            })?;
+        let info = adapter.get_info();
+        if info.device_type == DeviceType::Cpu {
+            eprintln!(
+                "dcat: no GPU found, using the slower software renderer {}",
+                info.name
+            );
+        }
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor {
                 label: Some("Device"),
