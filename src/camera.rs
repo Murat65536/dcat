@@ -1,7 +1,10 @@
 use std::f32::consts::FRAC_PI_2;
 
 use asset_importer::AABB;
-use glam::{Mat4, Vec3};
+use glam::{
+    Mat4, Vec3,
+    camera::rh::{proj::directx, view},
+};
 
 const FOV_DEGREES: f32 = 60.0;
 const NEAR_PLANE: f32 = 0.01;
@@ -38,14 +41,14 @@ impl Camera {
     }
 
     pub fn view_matrix(&self) -> Mat4 {
-        Mat4::look_at_rh(self.position, self.target, Vec3::Y)
+        view::look_at_mat4(self.position, self.target, Vec3::Y)
     }
 
     pub fn projection_matrix(&self) -> Mat4 {
         // Reversed depth (1 at the near plane, approaching 0 with distance)
         // keeps precision far away, and with no far plane nothing is clipped
-        // however far the camera moves
-        Mat4::perspective_infinite_reverse_rh(self.fov, self.aspect, NEAR_PLANE)
+        // however far the camera moves. wgpu's clip space matches DirectX's.
+        directx::perspective_infinite_reverse(self.fov, self.aspect, NEAR_PLANE)
     }
 
     // Unit vector the camera looks along, from its yaw and pitch
