@@ -253,6 +253,42 @@ fn mesh_vertices(mesh: &Mesh, uv_channel: usize) -> Option<(Vec<Vertex>, Vec<u32
     Some((vertices, indices, uvs.is_some()))
 }
 
+// Give vertices whose normal has no direction the normal of their triangle.
+// Assimp only generates normals for meshes that have none at all, but some
+// exporters write zeros instead, mostly in STL files. Its FIND_INVALID_DATA
+// step would handle those, but it throws away the whole mesh's normals over a
+// single bad one, and texture coordinates that are all the same.
+fn repair_normals(vertices: &mut Vec<Vertex>, indices: &mut [u32]) {
+    let usable = |normal: [f32; 3]| Vec3::from(normal).try_normalize().is_some();
+    let broken: Vec<bool> = vertices.iter().map(|v| !usable(v.normal)).collect();
+    if !broken.contains(&true) {
+        return;
+    }
+
+    for triangle in indices.as_chunks_mut::<3>().0 {
+        if !triangle.iter().any(|&index| broken[index as usize]) {
+            continue;
+        }
+        let [a, b, c] = triangle.map(|index| Vec3::from(vertices[index as usize].position));
+        // A triangle without an area isn't visible, so any direction will do
+        let normal = (b - a).cross(c - a).normalize_or(Vec3::Y).to_array();
+        for index in triangle {
+            let vertex = &mut vertices[*index as usize];
+            if !broken[*index as usize] || vertex.normal == normal {
+                continue;
+            }
+            if usable(vertex.normal) {
+                // Already repaired for a triangle facing another way
+                let copy = Vertex { normal, ..*vertex };
+                *index = vertices.len() as u32;
+                vertices.push(copy);
+            } else {
+                vertex.normal = normal;
+            }
+        }
+    }
+}
+
 // Each mesh stored once and drawn at every node that places it
 fn static_geometry(
     scene: &Scene,
@@ -269,11 +305,13 @@ fn static_geometry(
         let Some(mesh) = scene.mesh(scene_index) else {
             continue;
         };
-        let Some((mesh_vertices, mesh_indices, mesh_has_uvs)) = mesh_vertices(&mesh, uv_channel)
+        let Some((mut mesh_vertices, mut mesh_indices, mesh_has_uvs)) =
+            mesh_vertices(&mesh, uv_channel)
         else {
             continue;
         };
         has_uvs |= mesh_has_uvs;
+        repair_normals(&mut mesh_vertices, &mut mesh_indices);
 
         let first_index = u32::try_from(indices.len())?;
         let base_vertex = i32::try_from(vertices.len())?;
@@ -349,7 +387,7 @@ fn animated_geometry(
             let Some(mesh) = scene.mesh(scene_index) else {
                 continue;
             };
-            let Some((mut mesh_vertices, mesh_indices, mesh_has_uvs)) =
+            let Some((mut mesh_vertices, mut mesh_indices, mesh_has_uvs)) =
                 mesh_vertices(&mesh, uv_channel)
             else {
                 continue;
@@ -376,6 +414,8 @@ fn animated_geometry(
                 let total: f32 = vertex.bone_weights.iter().sum();
                 vertex.bone_weights = vertex.bone_weights.map(|w| w / total);
             }
+            // After the bones, which refer to vertices by their original index
+            repair_normals(&mut mesh_vertices, &mut mesh_indices);
 
             let first_index = u32::try_from(indices.len())?;
             let base_vertex = i32::try_from(vertices.len())?;
@@ -811,6 +851,69 @@ mod tests {
             let length = glam::Vec3::from(vertex.normal).length();
             assert!((length - 1.0).abs() < 1e-3, "normal length {length}");
         }
+    }
+
+    #[test]
+    fn zeroed_normals_are_replaced() {
+        use glam::Vec3;
+        let model = ModelData::load(
+            Path::new("tests/fixtures/stl/zero_normals.stl"),
+            TextureOverrides::default(),
+        )
+        .unwrap();
+        assert_valid_geometry(&model);
+        assert_eq!(model.indices.len(), 4 * 3);
+
+        // Every corner has its own triangle's normal, facing out of the shape
+        let inside = Vec3::splat(0.25);
+        for triangle in model.indices.as_chunks::<3>().0 {
+            let corners = triangle.map(|index| &model.vertices[index as usize]);
+            let [a, b, c] = corners.map(|vertex| Vec3::from(vertex.position));
+            let expected = (b - a).cross(c - a).normalize();
+            assert!(expected.dot(a - inside) > 0.0);
+            for vertex in corners {
+                let normal = Vec3::from(vertex.normal);
+                assert!(normal.abs_diff_eq(expected, 1e-6), "{normal} != {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_broken_normals_are_replaced() {
+        let vertex = |position, normal| Vertex {
+            position,
+            normal,
+            uv: [0.5, 0.25],
+            tangent: [1.0, 0.0, 0.0],
+            bitangent: [0.0, 0.0, 1.0],
+            bone_ids: [7, 0, 0, 0],
+            bone_weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let smooth = [0.6, 0.0, 0.8];
+        // Two triangles sharing an edge, one facing +Z and one facing +X, and
+        // a third with no area
+        let mut vertices = vec![
+            vertex([0.0, 0.0, 0.0], [0.0; 3]),
+            vertex([0.0, 1.0, 0.0], smooth),
+            vertex([-1.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0]),
+            vertex([0.0, 0.0, -1.0], smooth),
+            vertex([5.0, 5.0, 5.0], [0.0; 3]),
+        ];
+        let mut indices = vec![0, 1, 2, 0, 3, 1, 4, 4, 4];
+        repair_normals(&mut vertices, &mut indices);
+
+        let normals: Vec<_> = indices
+            .iter()
+            .map(|&index| vertices[index as usize].normal)
+            .collect();
+        let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        assert_eq!(normals, [z, smooth, z, x, smooth, smooth, y, y, y]);
+        // The shared corner was split, keeping everything but the normal
+        assert_eq!(vertices.len(), 6);
+        assert_eq!(indices, [0, 1, 2, 5, 3, 1, 4, 4, 4]);
+        assert_eq!(vertices[5].position, vertices[0].position);
+        assert_eq!(vertices[5].uv, vertices[0].uv);
+        assert_eq!(vertices[5].bone_ids, vertices[0].bone_ids);
     }
 
     #[test]
