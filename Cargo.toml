@@ -19,7 +19,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 crossterm = "0.29.0"
 glam = { version = "0.34.3", features = ["bytemuck"] }
 image = "0.25.10"
-input_query = "0.5.3"
+input_query = "0.5.4"
 pollster = "1.0.1"
 profiling = "1.0.18"
 serde = { version = "1.0.230", features = ["derive"] }

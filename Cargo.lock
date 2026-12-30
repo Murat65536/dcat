@@ -1018,9 +1018,9 @@ dependencies = [
 
 [[package]]
 name = "input_query"
-version = "0.5.3"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8271809aea566130f5aa08a700cdf3b9be7fad2b9b14a4abb0bee7147189bbe2"
+checksum = "3941662dc49d235ecf0b0e81498df070bf4042015d72afe534b0bd5b2b1d5bb8"
 dependencies = [
  "core-graphics",
  "evdev",
