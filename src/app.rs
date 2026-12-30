@@ -13,9 +13,9 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use image::{DynamicImage, RgbaImage};
-use input_query::InputHandler;
+use input_query::{InputHandler, MouseCapture};
 use pollster::block_on;
 use termblit::{Frame, OutputMode, Terminal};
 
@@ -33,6 +33,9 @@ use crate::{
 
 // Waiting for input can wake up late, so the end of each frame is spent spinning
 const SPIN_MARGIN: Duration = Duration::from_millis(2);
+
+// A typical cell, so dragging feels the same in every terminal
+const CELL_PIXELS: Vec2 = Vec2::new(10.0, 20.0);
 
 // In raw mode Ctrl+C is a key press, but these still come from `kill`
 #[cfg(unix)]
@@ -71,6 +74,8 @@ pub struct App {
     config: Config,
     output_mode: OutputMode,
     renderer: Renderer,
+    // Dropped before the terminal, which must still be in raw mode
+    mouse: Option<MouseCapture>,
     terminal: Terminal,
     width: u32,
     height: u32,
@@ -85,7 +90,7 @@ pub struct App {
     spin_angle: f32,
     move_speed: f32,
     held_keys: HeldKeys,
-    last_mouse: (u16, u16),
+    last_mouse: Vec2,
 
     animation: Option<AnimationData>,
     player: AnimationPlayer,
@@ -238,6 +243,7 @@ impl App {
 
         let quit_signal = register_quit_signals()?;
         let mut terminal = Terminal::new(output_mode, &config.terminal_options())?;
+        let mouse = config.mouse_orbit.then(MouseCapture::new).transpose()?;
         let keyboard = keyboard.filter(|_| !terminal.reports_key_releases());
         if keyboard.is_some() {
             terminal.report_focus()?;
@@ -256,6 +262,7 @@ impl App {
             config,
             output_mode,
             renderer,
+            mouse,
             terminal,
             width,
             height,
@@ -267,7 +274,7 @@ impl App {
             base_model_matrix,
             spin_angle: 0.0,
             held_keys,
-            last_mouse: (0, 0),
+            last_mouse: Vec2::ZERO,
             animation,
             player: AnimationPlayer::new(),
             bone_matrices: Vec::new(),
@@ -451,26 +458,21 @@ impl App {
         }
     }
 
-    fn handle_mouse(&mut self, mouse: MouseEvent) {
-        let position = (mouse.column, mouse.row);
-        let delta = (
-            f32::from(position.0) - f32::from(self.last_mouse.0),
-            f32::from(position.1) - f32::from(self.last_mouse.1),
-        );
-        let sensitivity = self.config.mouse_sensitivity;
-        let zoom_step = self.config.controls.zoom_step;
+    fn handle_mouse(&mut self, event: MouseEvent) {
+        let Some(mouse) = &self.mouse else {
+            return;
+        };
+        let cells = mouse.position(event.column, event.row);
+        let position = Vec2::new(cells.column, cells.row) * CELL_PIXELS;
+        let drag = (position - self.last_mouse) * self.config.mouse_sensitivity;
+        self.last_mouse = position;
 
-        match mouse.kind {
-            MouseEventKind::Down(_) => self.last_mouse = position,
-            MouseEventKind::Drag(MouseButton::Left) => {
-                self.last_mouse = position;
-                self.camera
-                    .orbit(delta.0 * sensitivity, -delta.1 * sensitivity);
-            }
+        let zoom_step = self.config.controls.zoom_step;
+        match event.kind {
+            MouseEventKind::Drag(MouseButton::Left) => self.camera.orbit(drag.x, -drag.y),
             MouseEventKind::Drag(MouseButton::Right | MouseButton::Middle) => {
-                self.last_mouse = position;
-                let pan_speed = sensitivity * self.config.controls.pan_speed;
-                self.camera.pan(delta.0 * pan_speed, delta.1 * pan_speed);
+                let pan = drag * self.config.controls.pan_speed;
+                self.camera.pan(pan.x, pan.y);
             }
             MouseEventKind::ScrollUp => self.camera.zoom(zoom_step),
             MouseEventKind::ScrollDown => self.camera.zoom(-zoom_step),

@@ -14,6 +14,7 @@
 
 - `--controls` shows the keys you've set and the mouse controls.
 - The whole model fits in narrow windows, so it looks smaller there.
+- Dragging the mouse is equally fast in every terminal.
 
 ### Fixed
 
@@ -24,3 +25,4 @@
 - Some animated models had parts in the wrong place.
 - `--model-scale` had no visible effect.
 - `--no-lighting` changed colors.
+- Dragging the mouse to the edge of the window could throw the model out of view.

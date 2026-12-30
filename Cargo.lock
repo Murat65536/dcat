@@ -1018,12 +1018,13 @@ dependencies = [
 
 [[package]]
 name = "input_query"
-version = "0.5.1"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "693cfa0ff4acdc5ca45c91de415afe988e3119fbef1bc12962de0190893c910b"
+checksum = "8271809aea566130f5aa08a700cdf3b9be7fad2b9b14a4abb0bee7147189bbe2"
 dependencies = [
  "core-graphics",
  "evdev",
+ "libc",
  "windows",
 ]
 

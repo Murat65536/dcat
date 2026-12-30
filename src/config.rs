@@ -193,9 +193,8 @@ impl Config {
             cell_size: self.cell_size,
             kitty_image_id: self.kitty_image_id,
             kitty_shared_memory: self.kitty_shared_memory,
-            mouse_capture: self.mouse_orbit,
             key_releases: self.keyboard_controls,
-            diff_frames: false,
+            ..Default::default()
         }
     }
 }
