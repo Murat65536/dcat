@@ -65,6 +65,31 @@ impl TextureImage {
         let scale = max_dimension as f32 / self.width.max(self.height) as f32;
         let width = ((self.width as f32 * scale) as u32).clamp(1, max_dimension);
         let height = ((self.height as f32 * scale) as u32).clamp(1, max_dimension);
+        self.resized(width, height)
+    }
+
+    // This image with the opacity another one holds as its alpha. That's the
+    // other's own alpha if it uses it, or else its brightness.
+    pub fn with_opacity(self, opacity: Self) -> Self {
+        let from_alpha = opacity.has_transparency();
+        // Keep the detail of both
+        let width = self.width.max(opacity.width);
+        let height = self.height.max(opacity.height);
+        let mut image = self.resized(width, height);
+        let opacity = opacity.resized(width, height);
+
+        let pixels = image.pixels.as_chunks_mut::<4>().0;
+        for (pixel, opacity) in pixels.iter_mut().zip(opacity.pixels.as_chunks::<4>().0) {
+            // Opacity maps are greyscale, so any channel is the brightness
+            pixel[3] = if from_alpha { opacity[3] } else { opacity[0] };
+        }
+        image
+    }
+
+    fn resized(self, width: u32, height: u32) -> Self {
+        if (self.width, self.height) == (width, height) {
+            return self;
+        }
         let image = RgbaImage::from_raw(self.width, self.height, self.pixels)
             .expect("pixel buffer matches dimensions");
         Self::from_rgba(image::imageops::resize(
@@ -105,6 +130,37 @@ mod tests {
 
         let small = TextureImage::default_diffuse().fit_within(200);
         assert_eq!(small, TextureImage::default_diffuse());
+    }
+
+    #[test]
+    fn opacity_becomes_alpha() {
+        let alphas = |image: &TextureImage| -> Vec<u8> {
+            image
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[3])
+                .collect()
+        };
+        let row = |pixels: &[[u8; 4]]| TextureImage {
+            width: pixels.len() as u32,
+            height: 1,
+            pixels: pixels.concat(),
+        };
+
+        // From the brightness of a greyscale map, at the larger size of the two
+        let color = TextureImage::solid([10, 20, 30, 255]);
+        let grey = row(&[[0, 0, 0, 255], [90, 90, 90, 255]]);
+        let combined = color.clone().with_opacity(grey);
+        assert_eq!((combined.width, combined.height), (2, 1));
+        assert_eq!(combined.pixels[..3], [10, 20, 30]);
+        assert_eq!(combined.pixels[4..7], [10, 20, 30]);
+        assert_eq!(alphas(&combined), [0, 90]);
+
+        // From alpha where there is some
+        let with_alpha = row(&[[200, 200, 200, 40], [200, 200, 200, 255]]);
+        assert_eq!(alphas(&color.with_opacity(with_alpha)), [40, 255]);
     }
 
     #[test]

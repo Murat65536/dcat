@@ -555,10 +555,10 @@ fn load_materials(
     overrides: TextureOverrides,
     textures: &mut TextureLoader,
 ) -> Vec<Material> {
-    let texture_source = |material: &SceneMaterial, types: [TextureType; 2]| {
+    let texture_source = |material: &SceneMaterial, types: &[TextureType]| {
         types
-            .into_iter()
-            .find_map(|texture_type| material.texture(texture_type, 0))
+            .iter()
+            .find_map(|&texture_type| material.texture(texture_type, 0))
             .and_then(|texture| resolve_texture_path(model_dir, &texture.path, scene))
     };
     let override_source = |path: Option<&Path>| path.map(TextureSource::from_argument);
@@ -567,16 +567,23 @@ fn load_materials(
         .materials()
         .map(|material| {
             let diffuse = override_source(overrides.diffuse).or_else(|| {
-                texture_source(&material, [TextureType::Diffuse, TextureType::BaseColor])
+                texture_source(&material, &[TextureType::Diffuse, TextureType::BaseColor])
             });
-            let normal = override_source(overrides.normal)
-                .or_else(|| texture_source(&material, [TextureType::Normals, TextureType::Height]));
+            let normal = override_source(overrides.normal).or_else(|| {
+                texture_source(&material, &[TextureType::Normals, TextureType::Height])
+            });
+            let opacity = texture_source(&material, &[TextureType::Opacity]);
 
-            Material {
-                diffuse: textures.load(diffuse, TextureRole::Diffuse),
+            let has_opacity_texture = opacity.is_some();
+            let mut result = Material {
+                diffuse: textures.load_with_opacity(diffuse, opacity, TextureRole::Diffuse),
                 normal: textures.load(normal, TextureRole::Normal),
                 ..material_properties(&material)
+            };
+            if has_opacity_texture && result.alpha_mode == AlphaMode::Opaque {
+                result.alpha_mode = texture_alpha_mode(&textures.textures[result.diffuse].image);
             }
+            result
         })
         .collect();
 
@@ -590,6 +597,23 @@ fn load_materials(
     materials
 }
 
+// How to draw a material that is as opaque as its texture
+fn texture_alpha_mode(image: &TextureImage) -> AlphaMode {
+    if !image.has_transparency() {
+        return AlphaMode::Opaque;
+    }
+    // Leaves, fences and the like are solid or missing nearly everywhere, with
+    // soft edges at most. They're cut out, as blending doesn't sort the
+    // surfaces within a mesh.
+    let pixels = image.pixels.as_chunks::<4>().0;
+    let partial = pixels.iter().filter(|p| (16..240).contains(&p[3])).count();
+    if partial * 10 < pixels.len() {
+        AlphaMode::Mask
+    } else {
+        AlphaMode::Blend
+    }
+}
+
 // Translate the file's material parameters into the Blinn-Phong inputs the shader uses
 fn material_properties(material: &SceneMaterial) -> Material {
     let mut result = Material::default();
@@ -601,6 +625,14 @@ fn material_properties(material: &SceneMaterial) -> Material {
     }) {
         result.base_color = [color.x, color.y, color.z, color.w];
     }
+    // Nothing is meant to be entirely invisible. Zero comes from exporters that
+    // write opacity as transparency, like MTL files with "Tr 1.0".
+    let opacity = material
+        .opacity()
+        .filter(|&opacity| opacity > 0.0)
+        .unwrap_or(1.0);
+    // Not multiplied, as glTF's opacity is its base color's alpha again
+    result.base_color[3] = result.base_color[3].min(opacity);
 
     result.alpha_mode = match material
         .get_string_property_str("$mat.gltf.alphaMode")
@@ -610,9 +642,10 @@ fn material_properties(material: &SceneMaterial) -> Material {
     {
         Some("MASK") => AlphaMode::Mask,
         Some("BLEND") => AlphaMode::Blend,
-        _ if material.opacity().is_some_and(|opacity| opacity < 1.0) => AlphaMode::Blend,
-        _ if material.texture_count(TextureType::Opacity) > 0 => AlphaMode::Blend,
-        _ => AlphaMode::Opaque,
+        // glTF ignores alpha unless the material asks for it
+        Some(_) => AlphaMode::Opaque,
+        None if opacity < 1.0 => AlphaMode::Blend,
+        None => AlphaMode::Opaque,
     };
     if let Ok(Some(cutoff)) = material.get_float_property_str("$mat.gltf.alphaCutoff") {
         result.alpha_cutoff = cutoff;
@@ -729,7 +762,8 @@ enum TextureRole {
 struct TextureLoader<'a> {
     scene: &'a Scene,
     textures: Vec<ModelTexture>,
-    cache: HashMap<(Option<TextureSource>, TextureRole), usize>,
+    // By the texture, the one holding its opacity, and what it's for
+    cache: HashMap<(Option<TextureSource>, Option<TextureSource>, TextureRole), usize>,
 }
 
 impl<'a> TextureLoader<'a> {
@@ -742,7 +776,19 @@ impl<'a> TextureLoader<'a> {
     }
 
     fn load(&mut self, source: Option<TextureSource>, role: TextureRole) -> usize {
-        let key = (source, role);
+        self.load_with_opacity(source, None, role)
+    }
+
+    // Load a texture whose opacity may be in another one
+    fn load_with_opacity(
+        &mut self,
+        source: Option<TextureSource>,
+        opacity: Option<TextureSource>,
+        role: TextureRole,
+    ) -> usize {
+        // Often they're the same file, with the opacity already in its alpha
+        let opacity = opacity.filter(|opacity| source.as_ref() != Some(opacity));
+        let key = (source, opacity, role);
         if let Some(&index) = self.cache.get(&key) {
             return index;
         }
@@ -751,13 +797,19 @@ impl<'a> TextureLoader<'a> {
             TextureRole::Diffuse => TextureImage::default_diffuse,
             TextureRole::Normal => TextureImage::flat_normal,
         };
-        let image = match &key.0 {
+        let mut image = match &key.0 {
             None => fallback(),
             Some(source) => self.decode(source).unwrap_or_else(|error| {
                 eprintln!("Warning: {error}, using a default texture");
                 fallback()
             }),
         };
+        if let Some(opacity) = &key.1 {
+            match self.decode(opacity) {
+                Ok(opacity) => image = image.with_opacity(opacity),
+                Err(error) => eprintln!("Warning: {error}, ignoring its opacity"),
+            }
+        }
 
         let index = self.textures.len();
         self.textures.push(ModelTexture {
@@ -1019,12 +1071,65 @@ mod tests {
         // Fully metallic surfaces get the strongest highlight
         assert_eq!(blended.specular_strength, 1.0);
 
+        // Alpha below 1 means nothing in a material marked opaque
+        let opaque = material(2);
+        assert_eq!(opaque.base_color[3], 0.5);
+        assert_eq!(opaque.alpha_mode, AlphaMode::Opaque);
+
         // Both materials share the one embedded texture, decoded once
         assert_eq!(masked.diffuse, blended.diffuse);
         let texture = &model.textures[masked.diffuse].image;
         assert_eq!((texture.width, texture.height), (2, 2));
         assert_eq!(&texture.pixels[0..4], &[255, 0, 0, 255]);
         assert!(texture.has_transparency());
+    }
+
+    #[test]
+    fn mtl_transparency() {
+        let model = ModelData::load(
+            Path::new("tests/fixtures/obj/transparency.obj"),
+            TextureOverrides::default(),
+        )
+        .unwrap();
+        assert_valid_geometry(&model);
+        // The meshes come in the order the file uses the materials
+        assert_eq!(model.batches.len(), 3);
+        let material = |batch: usize| &model.materials[model.batches[batch].material];
+
+        let glass = material(0);
+        assert_eq!(glass.base_color, [0.0, 0.0, 1.0, 0.2]);
+        assert_eq!(glass.alpha_mode, AlphaMode::Blend);
+
+        let inverted = material(1);
+        assert_eq!(inverted.base_color, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(inverted.alpha_mode, AlphaMode::Opaque);
+
+        let cutout = material(2);
+        assert_eq!(cutout.base_color, [1.0; 4]);
+        assert_eq!(cutout.alpha_mode, AlphaMode::Mask);
+        let texture = &model.textures[cutout.diffuse].image;
+        assert_eq!((texture.width, texture.height), (2, 2));
+        assert_eq!(texture.pixels[..8], [255, 255, 255, 0, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn opacity_textures_blend_unless_cut_out() {
+        let with_alphas = |alphas: &[u8]| TextureImage {
+            width: alphas.len() as u32,
+            height: 1,
+            pixels: alphas.iter().flat_map(|&a| [255, 255, 255, a]).collect(),
+        };
+        let mode = |alphas: &[u8]| texture_alpha_mode(&with_alphas(alphas));
+        assert_eq!(mode(&[255; 16]), AlphaMode::Opaque);
+        assert_eq!(mode(&[0, 255, 0, 255]), AlphaMode::Mask);
+        assert_eq!(mode(&[128; 16]), AlphaMode::Blend);
+        assert_eq!(mode(&[0, 80, 160, 255]), AlphaMode::Blend);
+
+        // A few soft pixels along an edge still make a cutout
+        let mut edge = [255; 32];
+        edge[..15].fill(0);
+        edge[15] = 128;
+        assert_eq!(mode(&edge), AlphaMode::Mask);
     }
 
     #[test]

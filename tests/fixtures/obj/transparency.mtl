@@ -1,0 +1,15 @@
+# Mostly transparent
+newmtl glass
+Kd 0 0 1
+d 0.2
+
+# Some exporters write this for opaque materials
+newmtl inverted
+Kd 0 1 0
+d 1.0
+Tr 1.0
+
+# Shaped by a separate greyscale texture
+newmtl cutout
+Kd 1 1 1
+map_d opacity.png
