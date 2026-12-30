@@ -836,6 +836,21 @@ mod tests {
         assert!(!model.textures[material.normal].srgb);
     }
 
+    // The shader multiplies the texture by the material's color
+    #[test]
+    fn untextured_materials_keep_their_color() {
+        let model = ModelData::load(
+            Path::new("tests/fixtures/character/character_animated.fbx"),
+            TextureOverrides::default(),
+        )
+        .unwrap();
+        assert!(model.materials.iter().any(|m| m.base_color != [1.0; 4]));
+        for material in &model.materials {
+            let texture = &model.textures[material.diffuse].image;
+            assert_eq!(texture.pixels, [255; 4], "{:?}", material.base_color);
+        }
+    }
+
     #[test]
     fn texture_override_applies_to_every_material() {
         let texture = Path::new(SPOT).join("spot_texture.png");

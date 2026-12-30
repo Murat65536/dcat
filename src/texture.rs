@@ -19,9 +19,10 @@ impl TextureImage {
         }
     }
 
-    // Used when a material has no diffuse texture or it fails to load
+    // Used when a material has no diffuse texture or it fails to load. It's
+    // multiplied by the material's color, so white leaves that unchanged.
     pub fn default_diffuse() -> Self {
-        Self::solid([127, 127, 127, 255])
+        Self::solid([255, 255, 255, 255])
     }
 
     // Normal map that leaves surface normals unchanged
