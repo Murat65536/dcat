@@ -529,7 +529,7 @@ impl App {
         if (width, height) != (self.width, self.height) {
             self.width = width;
             self.height = height;
-            self.renderer.resize(width, height);
+            self.renderer.resize(width, height)?;
             self.camera.set_viewport(width, height);
         }
         // The terminal may have shrunk even if the render size is fixed

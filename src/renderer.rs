@@ -5,24 +5,25 @@ use glam::{Mat4, Vec3};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingType, BlendComponent, BlendFactor, BlendOperation, BlendState,
-    Buffer, BufferBindingType, BufferDescriptor, BufferUsages, COPY_BYTES_PER_ROW_ALIGNMENT, Color,
-    ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompareFunction, DepthBiasState,
-    DepthStencilState, Device, DeviceDescriptor, DeviceType, Extent3d, Features, FragmentState,
-    Instance, InstanceDescriptor, LoadOp, MapMode, MultisampleState, Operations, Origin3d,
-    PipelineLayout, PipelineLayoutDescriptor, PollType, PolygonMode, PowerPreference,
-    PrimitiveState, Queue, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
-    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions,
-    SamplerBindingType, ShaderModule, ShaderStages, StencilState, StoreOp, TexelCopyBufferInfo,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
-    TextureViewDescriptor, TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexState,
-    VertexStepMode, include_wgsl,
+    Buffer, BufferBindingType, BufferDescriptor, BufferUsages, Color, ColorTargetState,
+    ColorWrites, CommandEncoderDescriptor, CompareFunction, DepthBiasState, DepthStencilState,
+    Device, DeviceDescriptor, DeviceType, Extent3d, Features, FragmentState, Instance,
+    InstanceDescriptor, LoadOp, MapMode, MultisampleState, Operations, Origin3d, PipelineLayout,
+    PipelineLayoutDescriptor, PollType, PolygonMode, PowerPreference, PrimitiveState, Queue,
+    RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
+    RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions, SamplerBindingType,
+    ShaderModule, ShaderStages, StencilState, StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor, TextureDimension,
+    TextureFormat, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
+    TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexState, VertexStepMode,
+    include_wgsl,
     util::{BufferInitDescriptor, DeviceExt},
     vertex_attr_array,
 };
 
 use crate::{
     animation::MAX_BONES,
+    gpu_memory::{allocate, check_frame_size, padded_row_bytes},
     gpu_model::GpuModel,
     model::{self, ModelData},
 };
@@ -165,11 +166,13 @@ impl Renderer {
             .request_device(&DeviceDescriptor {
                 label: Some("Device"),
                 required_features: adapter.features() & Features::POLYGON_MODE_LINE,
+                // Everything the GPU can do, as wgpu's defaults rule out large models
+                required_limits: adapter.limits(),
                 ..Default::default()
             })
             .await?;
 
-        let targets = Targets::new(&device, width, height);
+        let targets = Targets::new(&device, width, height)?;
 
         let frame_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Frame Bind Group Layout"),
@@ -217,7 +220,7 @@ impl Renderer {
             .contains(Features::POLYGON_MODE_LINE)
             .then(|| pipeline("Wireframe Pipeline", PolygonMode::Line, true));
 
-        let gpu_model = GpuModel::new(&device, &queue, model, &material_layout);
+        let gpu_model = GpuModel::new(&device, &queue, model, &material_layout)?;
 
         let frame_buffer = device.create_buffer_init(&BufferInitDescriptor {
             label: Some("Frame Uniform Buffer"),
@@ -260,10 +263,11 @@ impl Renderer {
         })
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) {
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), Box<dyn Error>> {
         if (width, height) != (self.targets.width, self.targets.height) {
-            self.targets = Targets::new(&self.device, width, height);
+            self.targets = Targets::new(&self.device, width, height)?;
         }
+        Ok(())
     }
 
     // Switch between filled and wireframe drawing. Stays filled if the GPU
@@ -486,58 +490,63 @@ fn create_pipeline(
 }
 
 impl Targets {
-    fn new(device: &Device, width: u32, height: u32) -> Self {
+    fn new(device: &Device, width: u32, height: u32) -> Result<Self, String> {
+        check_frame_size(width, height, &device.limits())?;
+        let create_texture = |label, format, usage| {
+            allocate(device, "frame", || {
+                device.create_texture(&TextureDescriptor {
+                    label: Some(label),
+                    size: Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+            })
+        };
+
         // Color screen
-        let render_texture = device.create_texture(&TextureDescriptor {
-            label: Some("Render Texture"),
-            size: Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: COLOR_FORMAT,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let render_texture = create_texture(
+            "Render Texture",
+            COLOR_FORMAT,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        )?;
         let render_texture_view = render_texture.create_view(&TextureViewDescriptor::default());
 
         // Depth screen
-        let depth_texture = device.create_texture(&TextureDescriptor {
-            label: Some("Depth Texture"),
-            size: Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
+        let depth_texture = create_texture(
+            "Depth Texture",
+            DEPTH_FORMAT,
+            TextureUsages::RENDER_ATTACHMENT,
+        )?;
         let depth_texture_view = depth_texture.create_view(&TextureViewDescriptor::default());
 
-        let padded_bytes_per_row = (width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
-        let output_staging_buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("Output Staging Buffer"),
-            size: (padded_bytes_per_row * height) as u64,
-            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let padded_bytes_per_row = padded_row_bytes(width);
+        let output_staging_buffer = allocate(device, "frame", || {
+            device.create_buffer(&BufferDescriptor {
+                label: Some("Output Staging Buffer"),
+                size: padded_bytes_per_row * u64::from(height),
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        })?;
 
-        Self {
+        Ok(Self {
             render_texture,
             render_texture_view,
             depth_texture_view,
             output_staging_buffer,
             width,
             height,
-            padded_bytes_per_row,
-        }
+            // Fits, as the width is within the GPU's texture limit
+            padded_bytes_per_row: padded_bytes_per_row as u32,
+        })
     }
 }
 

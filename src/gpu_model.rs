@@ -12,6 +12,7 @@ use wgpu::{
 };
 
 use crate::{
+    gpu_memory::{allocate, upload_model_buffer},
     model::{AlphaMode, Material, ModelData, ModelTexture},
     texture::TextureImage,
 };
@@ -75,28 +76,31 @@ impl GpuModel {
         queue: &Queue,
         model: &ModelData,
         material_layout: &BindGroupLayout,
-    ) -> Self {
-        let vertex_buffer = device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("Model Vertex Buffer"),
-            contents: bytemuck::cast_slice(&model.vertices),
-            usage: BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("Model Index Buffer"),
-            contents: bytemuck::cast_slice(&model.indices),
-            usage: BufferUsages::INDEX,
-        });
-        let instance_buffer = device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("Model Instance Buffer"),
-            contents: bytemuck::cast_slice(&model.instances),
-            usage: BufferUsages::VERTEX,
-        });
+    ) -> Result<Self, String> {
+        let vertex_buffer = upload_model_buffer(
+            device,
+            "vertices",
+            bytemuck::cast_slice(&model.vertices),
+            BufferUsages::VERTEX,
+        )?;
+        let index_buffer = upload_model_buffer(
+            device,
+            "indices",
+            bytemuck::cast_slice(&model.indices),
+            BufferUsages::INDEX,
+        )?;
+        let instance_buffer = upload_model_buffer(
+            device,
+            "instances",
+            bytemuck::cast_slice(&model.instances),
+            BufferUsages::VERTEX,
+        )?;
 
         let texture_views: Vec<TextureView> = model
             .textures
             .iter()
             .map(|texture| upload_texture(device, queue, texture))
-            .collect();
+            .collect::<Result<_, _>>()?;
 
         let sampler = device.create_sampler(&SamplerDescriptor {
             label: Some("Material Sampler"),
@@ -159,7 +163,7 @@ impl GpuModel {
             })
             .collect();
 
-        Self {
+        Ok(Self {
             vertex_buffer,
             index_buffer,
             instance_buffer,
@@ -167,7 +171,7 @@ impl GpuModel {
             instance_centers: model.instance_centers.clone(),
             material_bind_groups,
             has_uvs: model.has_uvs,
-        }
+        })
     }
 
     pub fn has_uvs(&self) -> bool {
@@ -252,7 +256,11 @@ fn blend_draw_order(
         .collect()
 }
 
-fn upload_texture(device: &Device, queue: &Queue, texture: &ModelTexture) -> TextureView {
+fn upload_texture(
+    device: &Device,
+    queue: &Queue,
+    texture: &ModelTexture,
+) -> Result<TextureView, String> {
     let max_dimension = device.limits().max_texture_dimension_2d;
     let resized;
     let image: &TextureImage = if texture.image.width.max(texture.image.height) > max_dimension {
@@ -272,34 +280,39 @@ fn upload_texture(device: &Device, queue: &Queue, texture: &ModelTexture) -> Tex
         height: image.height,
         depth_or_array_layers: 1,
     };
-    let gpu_texture = device.create_texture(&TextureDescriptor {
-        label: Some("Material Texture"),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format,
-        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
+    let gpu_texture = allocate(device, "model's textures", || {
+        device.create_texture(&TextureDescriptor {
+            label: Some("Material Texture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    })?;
 
-    queue.write_texture(
-        TexelCopyTextureInfo {
-            texture: &gpu_texture,
-            mip_level: 0,
-            origin: Origin3d::ZERO,
-            aspect: TextureAspect::All,
-        },
-        &image.pixels,
-        TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(image.width * 4),
-            rows_per_image: Some(image.height),
-        },
-        size,
-    );
+    // Uploading takes a temporary buffer as large as the texture
+    allocate(device, "model's textures", || {
+        queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &gpu_texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            &image.pixels,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(image.width * 4),
+                rows_per_image: Some(image.height),
+            },
+            size,
+        );
+    })?;
 
-    gpu_texture.create_view(&TextureViewDescriptor::default())
+    Ok(gpu_texture.create_view(&TextureViewDescriptor::default()))
 }
 
 #[cfg(test)]
