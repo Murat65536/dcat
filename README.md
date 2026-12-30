@@ -21,13 +21,18 @@ Windows:
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/Murat65536/dcat/releases/latest/download/dcat-installer.ps1 | iex"
 ```
 
-Or with Cargo: `cargo install dcat`. To build from source, see [BUILD.md](BUILD.md).
+With Homebrew: `brew install Murat65536/tap/dcat`. With Cargo: `cargo install dcat`. To build from source, see [BUILD.md](BUILD.md).
 
 ## Usage
 
 ```sh
 dcat model.glb
+dcat --once model.glb             # print one frame and exit
+dcat --image out.png model.glb    # save one frame as an image
 ```
+
+It opens glTF, FBX, OBJ, STL, PLY, COLLADA and most other formats
+[Assimp](https://github.com/assimp/assimp) can read.
 
 Run `dcat --help` for options and `dcat --controls` for the keys.
 
