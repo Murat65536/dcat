@@ -22,7 +22,7 @@ use termblit::{Frame, OutputMode, Terminal};
 
 use crate::{
     animation::AnimationPlayer,
-    camera::{Camera, Framing},
+    camera::{Camera, Framing, start_position},
     cli::Args,
     input::{HeldKey, HeldKeys},
     model::{AnimationData, ModelData, TextureOverrides},
@@ -139,7 +139,7 @@ impl Scene {
         };
 
         let framing = Framing::from_bounds(&model.bounds);
-        let camera_position = framing.camera_position(args.model_scale, args.camera_distance);
+        let camera_position = start_position(args.camera_distance);
         Ok(Self {
             renderer,
             camera: Camera::new(camera_position, Vec3::ZERO, width, height),

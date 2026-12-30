@@ -6,6 +6,7 @@ use glam::{
     camera::rh::{proj::directx, view},
 };
 
+// Across the shorter side of the window
 const FOV_DEGREES: f32 = 60.0;
 const NEAR_PLANE: f32 = 0.01;
 const MAX_PITCH: f32 = FRAC_PI_2 - 0.01;
@@ -13,10 +14,15 @@ const MIN_ORBIT_DISTANCE: f32 = 0.1;
 // Zoom and pan move further per step the further the camera is from its target
 const DISTANCE_SCALING_POWER: f32 = 1.25;
 
+// Where the camera starts, looking at the origin from slightly above and to the
+// side. The model's diagonal is one unit long there, before --model-scale.
+const START_POSITION: Vec3 = Vec3::new(0.3, 0.2, 1.2);
+
 #[derive(Clone, Debug)]
 pub struct Camera {
     pub position: Vec3,
     pub target: Vec3,
+    // Vertical, as the projection takes it
     fov: f32,
     aspect: f32,
     yaw: f32,
@@ -26,11 +32,12 @@ pub struct Camera {
 impl Camera {
     pub fn new(position: Vec3, target: Vec3, width: u32, height: u32) -> Self {
         let direction = (target - position).normalize_or_zero();
+        let aspect = width as f32 / height as f32;
         Self {
             position,
             target,
-            fov: FOV_DEGREES.to_radians(),
-            aspect: width as f32 / height as f32,
+            fov: vertical_fov(aspect),
+            aspect,
             yaw: direction.z.atan2(direction.x),
             pitch: direction.y.asin(),
         }
@@ -38,6 +45,7 @@ impl Camera {
 
     pub fn set_viewport(&mut self, width: u32, height: u32) {
         self.aspect = width as f32 / height as f32;
+        self.fov = vertical_fov(self.aspect);
     }
 
     pub fn view_matrix(&self) -> Mat4 {
@@ -132,7 +140,26 @@ impl Camera {
     }
 }
 
-// Initial placement of the model and camera, derived from the model's bounds.
+// The vertical field of view that covers FOV_DEGREES across the shorter side, so
+// a narrow window shows as much of the model as a wide one
+fn vertical_fov(aspect: f32) -> f32 {
+    let fov = FOV_DEGREES.to_radians();
+    if aspect < 1.0 {
+        2.0 * ((fov / 2.0).tan() / aspect).atan()
+    } else {
+        fov
+    }
+}
+
+// Where the camera starts, at the given distance from the origin if any
+pub fn start_position(camera_distance: Option<f32>) -> Vec3 {
+    match camera_distance {
+        Some(distance) => START_POSITION.normalize() * distance,
+        None => START_POSITION,
+    }
+}
+
+// Initial placement of the model, derived from its bounds.
 // The model is centered on the origin and scaled so its diagonal equals the
 // requested model scale.
 pub struct Framing {
@@ -169,22 +196,6 @@ impl Framing {
         coordinate_system
             * Mat4::from_scale(Vec3::splat(self.scale_factor(model_scale)))
             * Mat4::from_translation(-self.center)
-    }
-
-    // Camera position looking at the origin, slightly above and to the side
-    pub fn camera_position(&self, model_scale: f32, camera_distance: Option<f32>) -> Vec3 {
-        let diagonal = if self.diagonal > 0.0 {
-            self.diagonal
-        } else {
-            1.0
-        };
-        let offset = Vec3::new(diagonal * 0.3, diagonal * 0.2, diagonal * 1.2)
-            * self.scale_factor(model_scale);
-
-        match camera_distance {
-            Some(distance) => offset.normalize() * distance,
-            None => offset,
-        }
     }
 }
 
@@ -308,15 +319,58 @@ mod tests {
         assert!((min.distance(max) - 2.0).abs() < EPSILON);
     }
 
+    // The furthest the model reaches from the middle of the window, which its
+    // edges are 1 away from
+    fn screen_extent(size: Vec3, model_scale: f32, width: u32, height: u32) -> f32 {
+        let half = size * 0.5;
+        let bounds = AABB::new((-half).into(), half.into());
+        let model = Framing::from_bounds(&bounds).model_matrix(Mat4::IDENTITY, model_scale);
+        let camera = Camera::new(start_position(None), Vec3::ZERO, width, height);
+        let transform = camera.projection_matrix() * camera.view_matrix() * model;
+        (0..8)
+            .map(|corner| {
+                let sign = |bit| if corner & bit == 0 { -1.0 } else { 1.0 };
+                let clip = transform * (half * Vec3::new(sign(1), sign(2), sign(4))).extend(1.0);
+                assert!(clip.w > 0.0);
+                (clip.x / clip.w).abs().max((clip.y / clip.w).abs())
+            })
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn models_fit_windows_of_any_shape() {
+        for size in [
+            Vec3::ONE,
+            Vec3::new(20.0, 1.0, 1.0),
+            Vec3::new(1.0, 20.0, 1.0),
+            Vec3::new(1.0, 1.0, 20.0),
+        ] {
+            for (width, height) in [(100, 100), (100, 1000), (300, 400), (1000, 100)] {
+                let extent = screen_extent(size, 1.0, width, height);
+                assert!(extent < 1.0, "{size} in {width}x{height}: {extent}");
+            }
+        }
+    }
+
+    #[test]
+    fn resizing_updates_the_field_of_view() {
+        let mut resized = Camera::new(start_position(None), Vec3::ZERO, 200, 100);
+        resized.set_viewport(100, 200);
+        let narrow = Camera::new(start_position(None), Vec3::ZERO, 100, 200);
+        assert_eq!(resized.projection_matrix(), narrow.projection_matrix());
+    }
+
+    #[test]
+    fn model_scale_changes_the_size_on_screen() {
+        let extent = |scale| screen_extent(Vec3::ONE, scale, 100, 100);
+        assert!(extent(0.5) < extent(1.0) * 0.6);
+        assert!(extent(1.5) > extent(1.0) * 1.5);
+    }
+
     #[test]
     fn camera_distance_override() {
-        let bounds = AABB::new(
-            Vector3D::new(-1.0, -1.0, -1.0),
-            Vector3D::new(1.0, 1.0, 1.0),
-        );
-        let framing = Framing::from_bounds(&bounds);
-        let default = framing.camera_position(1.0, None);
-        let overridden = framing.camera_position(1.0, Some(5.0));
+        let default = start_position(None);
+        let overridden = start_position(Some(5.0));
         assert!((overridden.length() - 5.0).abs() < EPSILON);
         assert!(
             overridden
@@ -329,6 +383,5 @@ mod tests {
     fn empty_bounds_are_usable() {
         let framing = Framing::from_bounds(&AABB::empty());
         assert!(framing.model_matrix(Mat4::IDENTITY, 1.0).is_finite());
-        assert!(framing.camera_position(1.0, None).is_finite());
     }
 }

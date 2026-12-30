@@ -123,6 +123,13 @@ fn apply_tone_mapping_and_gamma(hdr_color: vec3<f32>) -> vec3<f32> {
     return pow(mapped, vec3<f32>(1.0 / gamma));
 }
 
+// The sRGB encoding textures are decoded from, so an unlit one keeps its exact colors
+fn encode_srgb(color: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    let curve = 1.055 * pow(clamped, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(curve, clamped * 12.92, clamped <= vec3<f32>(0.0031308));
+}
+
 // Project the texture along each world axis and blend by the surface normal,
 // for models without texture coordinates
 fn triplanar_color(world_position: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
@@ -158,7 +165,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     if frame.enable_lighting == 0u {
-        return vec4<f32>(apply_tone_mapping_and_gamma(diffuse_color.rgb), diffuse_color.a);
+        return vec4<f32>(encode_srgb(diffuse_color.rgb), diffuse_color.a);
     }
 
     let tangent_normal = normalize(normal_sample * 2.0 - vec3<f32>(1.0));
