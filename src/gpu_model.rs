@@ -58,13 +58,12 @@ struct GpuBatch {
     blend: bool,
 }
 
-// A model's geometry, textures, and materials uploaded to the GPU
 pub struct GpuModel {
     vertex_buffer: Buffer,
     index_buffer: Buffer,
     instance_buffer: Buffer,
     batches: Vec<GpuBatch>,
-    // Model-space center of each instance, for ordering blended draws
+    // For ordering blended draws
     instance_centers: Vec<Vec3>,
     material_bind_groups: Vec<BindGroup>,
     has_uvs: bool,
@@ -178,7 +177,6 @@ impl GpuModel {
         self.has_uvs
     }
 
-    // Draw opaque meshes first, then blended ones over them from back to front
     pub fn draw(
         &self,
         pass: &mut RenderPass,
@@ -230,9 +228,7 @@ impl GpuModel {
     }
 }
 
-// Blended instances as (batch, instance), farthest from the camera first.
-// They are drawn without depth writes, so each must be drawn after whatever
-// it covers.
+// Farthest first, as blended draws don't write depth
 fn blend_draw_order(
     batches: &[GpuBatch],
     instance_centers: &[Vec3],
@@ -348,7 +344,6 @@ mod tests {
         let order = blend_draw_order(&batches, &centers, Mat4::IDENTITY, Vec3::ZERO);
         assert_eq!(order, vec![(1, 2), (2, 3), (1, 1)]);
 
-        // The model transform moves the instances before measuring
         let flipped = Mat4::from_rotation_y(std::f32::consts::PI);
         let camera = Vec3::new(0.0, 0.0, 10.0);
         let order = blend_draw_order(&batches, &centers, flipped, camera);

@@ -1,0 +1,68 @@
+# Everything here is optional and shown with its default.
+# Command-line options override this file.
+
+#output = "auto"  # or kitty, sixel, truecolor, palette, block
+#fps = 60
+#status_bar = false
+#lighting = true
+#background = "#000000"
+#field_of_view = 60  # degrees, 10 to 150
+#spin = 0.0  # radians per second
+#model_scale = 1.0
+#camera_distance = 1.25
+#keyboard_controls = false  # first-person movement
+#raw_keyboard = false  # see --help
+#mouse_orbit = false
+#mouse_sensitivity = 0.02
+#cell_size = "9x18"  # pixels, for terminals that don't report it
+#kitty_shared_memory = false
+#kitty_image_id = 1  # not used by --once
+
+[controls]
+#orbit_step = 22.5  # degrees per key press
+#zoom_step = 0.05
+#pan_speed = 0.2  # relative to mouse_sensitivity
+#move_speed = 0.5
+#look_speed = 115  # degrees per second
+#precise_factor = 0.25  # speed while "precise" is held
+#key_hold = 600  # milliseconds, raise if holding a key moves in bursts
+
+# Keys are a character like "w" or "é", or space, enter, tab, backspace, esc, up,
+# down, left, right, home, end, pageup, pagedown, insert, delete, f1 to f12, or in
+# first person and only some terminals, shift, ctrl, alt.
+# Use ["w", "up"] for several and [] for none. Ctrl+C always quits.
+
+[keys.general]
+#quit = "q"
+#toggle_wireframe = "m"
+#toggle_animation = "p"
+#previous_animation = "1"
+#next_animation = "2"
+
+[keys.orbit]
+#up = "w"
+#down = "s"
+#left = "a"
+#right = "d"
+#zoom_in = "e"
+#zoom_out = "r"
+
+[keys.first_person]
+#forward = "w"
+#back = "s"
+#left = "a"
+#right = "d"
+#up = "space"
+#down = "shift"
+#look_up = "i"
+#look_down = "k"
+#look_left = "j"
+#look_right = "l"
+#slower = "v"
+#faster = "b"
+#precise = "ctrl"
+
+# Replaces first_person when raw_keyboard is in use, with the same settings and
+# defaults. Keys are named by their place on a US keyboard, whatever they type.
+# The general keys still go by what they type.
+[keys.raw_keyboard]

@@ -30,13 +30,11 @@ pub struct Vertex {
     pub normal: [f32; 3],
     pub tangent: [f32; 3],
     pub bitangent: [f32; 3],
-    // Up to four bones moving the vertex, used only by animated models
     pub bone_ids: [u32; 4],
     pub bone_weights: [f32; 4],
 }
 
 impl Vertex {
-    // Where the vertex lands with the given bone matrices
     pub fn skinned_position(&self, bones: &[Mat4]) -> Vec3 {
         let skin: Mat4 = self
             .bone_ids
@@ -48,7 +46,7 @@ impl Vertex {
         skin.transform_point3(Vec3::from(self.position))
     }
 
-    // Add a bone influence, replacing the weakest if all four slots are used
+    // Replaces the weakest if all four slots are used
     fn add_bone(&mut self, bone: usize, weight: f32) {
         let slot = (0..4)
             .min_by(|&a, &b| self.bone_weights[a].total_cmp(&self.bone_weights[b]))
@@ -60,7 +58,6 @@ impl Vertex {
     }
 }
 
-// Per-instance transforms for one placement of a mesh in the scene
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Instance {
@@ -69,7 +66,6 @@ pub struct Instance {
     pub normal: [[f32; 3]; 3],
 }
 
-// A mesh drawn with one material at every place it appears in the scene
 pub struct MeshBatch {
     pub index_range: Range<u32>,
     pub base_vertex: i32,
@@ -115,40 +111,34 @@ pub struct ModelTexture {
     pub srgb: bool,
 }
 
-// Textures given on the command line, replacing those of every material
 #[derive(Clone, Copy, Default)]
 pub struct TextureOverrides<'a> {
     pub diffuse: Option<&'a Path>,
     pub normal: Option<&'a Path>,
 }
 
-// The skeleton and animations of an animated model
 pub struct AnimationData {
     pub skeleton: Skeleton,
     pub animations: Vec<Animation>,
 }
 
-// A model loaded into CPU memory, ready for upload
 pub struct ModelData {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub instances: Vec<Instance>,
-    // Bounding-box center of each instance in model space, for sorting
-    // blended draws by distance
+    // In model space, for sorting blended draws
     pub instance_centers: Vec<Vec3>,
     pub batches: Vec<MeshBatch>,
     pub materials: Vec<Material>,
     pub textures: Vec<ModelTexture>,
     pub bounds: AABB,
-    // Rotation that brings the file's up axis to +Y
+    // Rotates the file's up axis to +Y
     pub coordinate_system: Mat4,
-    // False when no mesh has texture coordinates, so textures are projected instead
+    // Otherwise textures are projected
     pub has_uvs: bool,
-    // Set for animated models, whose vertices are posed by bones
     pub animation: Option<AnimationData>,
 }
 
-// Meshes laid out for drawing
 struct Geometry {
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
@@ -216,8 +206,7 @@ impl ModelData {
     }
 }
 
-// A triangle mesh's vertices in mesh space, without bones. None for meshes
-// that aren't triangles, such as points and lines.
+// None for points and lines
 fn mesh_vertices(mesh: &Mesh, uv_channel: usize) -> Option<(Vec<Vertex>, Vec<u32>, bool)> {
     if !mesh.has_vertices() || !mesh.has_triangles() {
         return None;
@@ -253,11 +242,8 @@ fn mesh_vertices(mesh: &Mesh, uv_channel: usize) -> Option<(Vec<Vertex>, Vec<u32
     Some((vertices, indices, uvs.is_some()))
 }
 
-// Give vertices whose normal has no direction the normal of their triangle.
-// Assimp only generates normals for meshes that have none at all, but some
-// exporters write zeros instead, mostly in STL files. Its FIND_INVALID_DATA
-// step would handle those, but it throws away the whole mesh's normals over a
-// single bad one, and texture coordinates that are all the same.
+// Some exporters write zeros for normals, mostly in STLs. Assimp's
+// FIND_INVALID_DATA would drop the whole mesh's normals over a single bad one.
 fn repair_normals(vertices: &mut Vec<Vertex>, indices: &mut [u32]) {
     let usable = |normal: [f32; 3]| Vec3::from(normal).try_normalize().is_some();
     let broken: Vec<bool> = vertices.iter().map(|v| !usable(v.normal)).collect();
@@ -289,7 +275,6 @@ fn repair_normals(vertices: &mut Vec<Vertex>, indices: &mut [u32]) {
     }
 }
 
-// Each mesh stored once and drawn at every node that places it
 fn static_geometry(
     scene: &Scene,
     uv_channel: usize,
@@ -364,9 +349,8 @@ fn static_geometry(
     })
 }
 
-// Every mesh at every node that places it, in mesh space, posed by bones.
-// Vertices without a bone follow their node, so rigid parts move with node
-// animations. None when there are more bones than the shader holds.
+// Vertices without a bone follow their node. None when there are more bones
+// than the shader holds.
 fn animated_geometry(
     scene: &Scene,
     uv_channel: usize,
@@ -423,7 +407,6 @@ fn animated_geometry(
             batches.push(MeshBatch {
                 index_range: first_index..u32::try_from(indices.len())?,
                 base_vertex,
-                // Bones place the mesh, so each copy has a single fixed instance
                 instance_range: batches.len() as u32..batches.len() as u32 + 1,
                 material: mesh.material_index().min(material_count - 1),
             });
@@ -439,7 +422,6 @@ fn animated_geometry(
         return Ok(None);
     }
 
-    // Bounds and draw-order centers from the rest pose
     let mut rest_pose = Vec::new();
     skeleton.pose(None, &mut rest_pose);
     let mut bounds = AABB::empty();
@@ -519,21 +501,18 @@ fn visit_node(
     }
 }
 
-// Rotation that brings the declared up axis (assimp's UpAxis: 0 = X, 1 = Y,
-// 2 = Z) with the given sign (UpAxisSign: +1 or -1) onto +Y
+// Assimp's axes: 0 = X, 1 = Y, 2 = Z
 fn up_axis_conversion(axis: i32, sign: i32) -> Mat4 {
     let sign = if sign < 0 { -1.0 } else { 1.0 };
     let quarter_turn = 90f32.to_radians();
     match axis {
         0 => Mat4::from_rotation_z(sign * quarter_turn),
         2 => Mat4::from_rotation_x(-sign * quarter_turn),
-        // Y, or an unknown axis treated as Y
         _ if sign < 0.0 => Mat4::from_rotation_x(std::f32::consts::PI),
         _ => Mat4::IDENTITY,
     }
 }
 
-// The UV channel the diffuse textures are mapped with
 fn diffuse_uv_channel(scene: &Scene) -> usize {
     scene
         .materials()
@@ -595,14 +574,12 @@ fn load_materials(
     materials
 }
 
-// How to draw a material that is as opaque as its texture
 fn texture_alpha_mode(image: &TextureImage) -> AlphaMode {
     if !image.has_transparency() {
         return AlphaMode::Opaque;
     }
-    // Leaves, fences and the like are solid or missing nearly everywhere, with
-    // soft edges at most. They're cut out, as blending doesn't sort the
-    // surfaces within a mesh.
+    // Soft edges at most make a cutout, as blending doesn't sort the
+    // surfaces within a mesh
     let pixels = image.pixels.as_chunks::<4>().0;
     let partial = pixels.iter().filter(|p| (16..240).contains(&p[3])).count();
     if partial * 10 < pixels.len() {
@@ -612,7 +589,6 @@ fn texture_alpha_mode(image: &TextureImage) -> AlphaMode {
     }
 }
 
-// Translate the file's material parameters into the Blinn-Phong inputs the shader uses
 fn material_properties(material: &SceneMaterial) -> Material {
     let mut result = Material::default();
 
@@ -623,8 +599,7 @@ fn material_properties(material: &SceneMaterial) -> Material {
     }) {
         result.base_color = [color.x, color.y, color.z, color.w];
     }
-    // Nothing is meant to be entirely invisible. Zero comes from exporters that
-    // write opacity as transparency, like MTL files with "Tr 1.0".
+    // Zero comes from exporters that write transparency instead, like "Tr 1.0"
     let opacity = material
         .opacity()
         .filter(|&opacity| opacity > 0.0)
@@ -697,15 +672,12 @@ impl TextureSource {
     }
 }
 
-// The file name of a path written on any platform. Windows rules accept both
-// \ and / as separators, so they split paths from either platform.
+// Windows rules split on both \ and /
 fn file_name(path: &str) -> &str {
     Utf8WindowsPath::new(path).file_name().unwrap_or(path)
 }
 
-// Find the texture a material refers to. Exporters often store paths from the
-// authoring machine, so embedded textures are matched by file name and absolute
-// paths that don't exist are looked up next to the model instead.
+// Paths are often from the authoring machine, so also look next to the model
 fn resolve_texture_path(model_dir: &Path, path: &str, scene: &Scene) -> Option<TextureSource> {
     if path.is_empty() {
         return None;
@@ -732,16 +704,13 @@ fn resolve_file_path(model_dir: &Path, path: &str) -> PathBuf {
         return native.to_path_buf();
     }
 
-    // Parsed with Windows rules, which also accept Unix paths
     let written = Utf8WindowsPath::new(path);
 
-    // An absolute path from the machine the model was made on: C:\...,
-    // \\server\... or /home/...
+    // From another machine: C:\..., \\server\... or /home/...
     if written.has_root() || written.components().has_prefix() {
         return model_dir.join(file_name(path));
     }
 
-    // A relative path, rebuilt with this platform's separators
     model_dir.join(
         written
             .components()
@@ -756,7 +725,6 @@ enum TextureRole {
     Normal,
 }
 
-// Decodes each texture once, however many materials share it
 struct TextureLoader<'a> {
     scene: &'a Scene,
     textures: Vec<ModelTexture>,
@@ -777,14 +745,13 @@ impl<'a> TextureLoader<'a> {
         self.load_with_opacity(source, None, role)
     }
 
-    // Load a texture whose opacity may be in another one
     fn load_with_opacity(
         &mut self,
         source: Option<TextureSource>,
         opacity: Option<TextureSource>,
         role: TextureRole,
     ) -> usize {
-        // Often they're the same file, with the opacity already in its alpha
+        // Often the same file, with the opacity already in its alpha
         let opacity = opacity.filter(|opacity| source.as_ref() != Some(opacity));
         let key = (source, opacity, role);
         if let Some(&index) = self.cache.get(&key) {
@@ -873,7 +840,6 @@ mod tests {
         assert!(!model.batches.is_empty());
         assert!(!model.instances.is_empty());
 
-        // Every index must point at a real vertex
         for batch in &model.batches {
             for &index in
                 &model.indices[batch.index_range.start as usize..batch.index_range.end as usize]
@@ -896,7 +862,6 @@ mod tests {
         assert!(model.has_uvs);
         assert!(!model.bounds.is_empty());
 
-        // Normals were generated and are unit length
         for vertex in &model.vertices {
             let length = glam::Vec3::from(vertex.normal).length();
             assert!((length - 1.0).abs() < 1e-3, "normal length {length}");
@@ -914,7 +879,6 @@ mod tests {
         assert_valid_geometry(&model);
         assert_eq!(model.indices.len(), 4 * 3);
 
-        // Every corner has its own triangle's normal, facing out of the shape
         let inside = Vec3::splat(0.25);
         for triangle in model.indices.as_chunks::<3>().0 {
             let corners = triangle.map(|index| &model.vertices[index as usize]);
@@ -940,8 +904,7 @@ mod tests {
             bone_weights: [1.0, 0.0, 0.0, 0.0],
         };
         let smooth = [0.6, 0.0, 0.8];
-        // Two triangles sharing an edge, one facing +Z and one facing +X, and
-        // a third with no area
+        // Two triangles sharing an edge, and one without an area
         let mut vertices = vec![
             vertex([0.0, 0.0, 0.0], [0.0; 3]),
             vertex([0.0, 1.0, 0.0], smooth),
@@ -958,7 +921,6 @@ mod tests {
             .collect();
         let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
         assert_eq!(normals, [z, smooth, z, x, smooth, smooth, y, y, y]);
-        // The shared corner was split, keeping everything but the normal
         assert_eq!(vertices.len(), 6);
         assert_eq!(indices, [0, 1, 2, 5, 3, 1, 4, 4, 4]);
         assert_eq!(vertices[5].position, vertices[0].position);
@@ -1060,21 +1022,17 @@ mod tests {
         assert_eq!(masked.alpha_mode, AlphaMode::Mask);
         assert!((masked.alpha_cutoff - 0.25).abs() < 1e-6);
         assert_eq!(masked.base_color, [1.0, 0.5, 0.25, 1.0]);
-        // Roughness 0.5 maps to a moderate highlight. Assimp also derives a
-        // shininess from roughness, which sets the 0.2 specular floor.
+        // Assimp also derives a shininess from roughness, which sets the 0.2 floor
         assert!((masked.shininess - 68.0).abs() < 1e-3);
         assert!((masked.specular_strength - 0.2).abs() < 1e-6);
 
         assert_eq!(blended.alpha_mode, AlphaMode::Blend);
-        // Fully metallic surfaces get the strongest highlight
         assert_eq!(blended.specular_strength, 1.0);
 
-        // Alpha below 1 means nothing in a material marked opaque
         let opaque = material(2);
         assert_eq!(opaque.base_color[3], 0.5);
         assert_eq!(opaque.alpha_mode, AlphaMode::Opaque);
 
-        // Both materials share the one embedded texture, decoded once
         assert_eq!(masked.diffuse, blended.diffuse);
         let texture = &model.textures[masked.diffuse].image;
         assert_eq!((texture.width, texture.height), (2, 2));
@@ -1090,7 +1048,6 @@ mod tests {
         )
         .unwrap();
         assert_valid_geometry(&model);
-        // The meshes come in the order the file uses the materials
         assert_eq!(model.batches.len(), 3);
         let material = |batch: usize| &model.materials[model.batches[batch].material];
 
@@ -1123,7 +1080,6 @@ mod tests {
         assert_eq!(mode(&[128; 16]), AlphaMode::Blend);
         assert_eq!(mode(&[0, 80, 160, 255]), AlphaMode::Blend);
 
-        // A few soft pixels along an edge still make a cutout
         let mut edge = [255; 32];
         edge[..15].fill(0);
         edge[15] = 128;
@@ -1165,9 +1121,7 @@ mod tests {
         let bar_middle = vertex_at(Vec3::new(0.1, 1.0, 0.0));
         let flag_corner = vertex_at(Vec3::new(2.2, 0.2, 0.0));
 
-        // At the end of "bend" the elbow has turned 90 degrees about Z: the
-        // top of the bar swings around it, the middle row (half on each bone)
-        // lands between, and the rigid flag follows its node up by one
+        // The elbow has turned 90 degrees about Z and the flag has risen by one
         let bend = pose(Some(0));
         let check = |vertex: &Vertex, bones: &[Mat4], expected: Vec3| {
             let actual = vertex.skinned_position(bones);
@@ -1176,18 +1130,15 @@ mod tests {
         check(bar_top, &bend, Vec3::new(-1.0, 1.1, 0.0));
         check(bar_middle, &bend, Vec3::new(0.05, 1.05, 0.0));
         check(flag_corner, &bend, Vec3::new(2.2, 1.2, 0.0));
-        // "wave" turns the other way
         check(bar_top, &pose(Some(1)), Vec3::new(1.0, 0.9, 0.0));
 
-        // Framing uses the rest pose, flag included
         let min = Vec3::from(model.bounds.min);
         let max = Vec3::from(model.bounds.max);
         assert!(min.abs_diff_eq(Vec3::new(-0.1, -0.2, 0.0), 1e-4), "{min}");
         assert!(max.abs_diff_eq(Vec3::new(2.2, 2.0, 0.0), 1e-4), "{max}");
     }
 
-    // Two parts, each 0.8 wide and centered at x = -1 and x = 1, that rise by
-    // one over the animation
+    // Two parts 0.8 wide, centered at x = -1 and x = 1, that rise by one
     fn assert_two_parts_apart(name: &str) {
         use glam::Vec3;
         let path = Path::new("tests/fixtures/gltf").join(name);
@@ -1210,7 +1161,6 @@ mod tests {
         }
     }
 
-    // Two skins bind the same joint with different inverse bind matrices
     #[test]
     fn skins_sharing_a_joint_keep_their_own_binding() {
         assert_two_parts_apart("shared_joint.gltf");
@@ -1245,14 +1195,12 @@ mod tests {
             assert!((total - 1.0).abs() < 1e-4, "{:?}", vertex.bone_weights);
         }
 
-        // Framed upright: after the up-axis conversion it's taller than wide
         let size = model
             .coordinate_system
             .transform_vector3(Vec3::from(model.bounds.max) - Vec3::from(model.bounds.min))
             .abs();
         assert!(size.y > size.x && size.y > size.z, "{size}");
 
-        // Walking moves the vertices away from the rest pose
         let walk = data.animations.iter().find(|a| a.name == "Walk").unwrap();
         let (mut rest, mut walking) = (Vec::new(), Vec::new());
         data.skeleton.pose(None, &mut rest);
@@ -1310,7 +1258,6 @@ mod tests {
             resolve_file_path(dir, r"\\server\share\tex.png"),
             dir.join("tex.png")
         );
-        // Relative paths keep their folders in either separator style
         let in_textures = dir.join("textures").join("tex.png");
         assert_eq!(resolve_file_path(dir, r"textures\tex.png"), in_textures);
         assert_eq!(resolve_file_path(dir, "textures/tex.png"), in_textures);

@@ -3,36 +3,19 @@ use std::path::PathBuf;
 use clap::{ArgGroup, Parser, value_parser};
 use termblit::OutputMode;
 
-pub const CONTROLS: &str = "\
-Controls:
-q - Quit
-m - Toggle wireframe
-Animation:
-p - Play/pause animation
-1 - Previous animation
-2 - Next animation
-
-FPS controls:
-wasd - Move
-ijkl - Look around
-space - Move up
-shift - Move down
-v - slow down
-b - speed up
-Regular keyboard controls:
-wasd - rotate around the model
-e - zoom in
-r - zoom out
-";
-
 /// A 3D model viewer for the terminal
 #[derive(Parser, Debug)]
 #[command(version, about)]
 #[command(group(ArgGroup::new("output_mode").multiple(false)))]
-#[command(after_help = "With no output-mode flag, the best supported terminal format is selected.")]
+#[command(after_help = "\
+With no output-mode flag, the best supported terminal format is selected.
+
+Defaults can be changed in a config file, ~/.config/dcat/config.toml or
+%APPDATA%\\dcat\\config.toml on Windows. Start one with --print-config.")]
+// Options that the config file can also set are None unless given
 pub struct Args {
     /// Path to the model file
-    #[arg(required_unless_present_any = ["controls", "detect_output"])]
+    #[arg(required_unless_present_any = ["controls", "detect_output", "print_config"])]
     pub model_path: Option<PathBuf>,
 
     /// Path to the texture file
@@ -52,51 +35,51 @@ pub struct Args {
     pub height: Option<u32>,
 
     /// Pixels per terminal cell, like 9x18, for terminals that don't report it
-    #[arg(long, value_name = "WxH", value_parser = cell_size, conflicts_with_all = ["width", "height"])]
+    #[arg(long, value_name = "WxH", value_parser = parse_cell_size, conflicts_with_all = ["width", "height"])]
     pub cell_size: Option<(u32, u32)>,
 
     /// Camera distance from origin
     #[arg(long, value_name = "DIST", value_parser = positive_f32, allow_negative_numbers = true)]
     pub camera_distance: Option<f32>,
 
-    /// Scale multiplier for the model
-    #[arg(long, value_name = "SCALE", default_value_t = 1.0, value_parser = positive_f32, allow_negative_numbers = true)]
-    pub model_scale: f32,
+    /// Scale multiplier for the model [default: 1]
+    #[arg(long, value_name = "SCALE", value_parser = positive_f32, allow_negative_numbers = true)]
+    pub model_scale: Option<f32>,
 
-    /// Spin the model at the given speed (rad/s)
-    #[arg(long, value_name = "SPEED", default_value_t = 0.0, value_parser = finite_f32, allow_negative_numbers = true)]
-    pub spin: f32,
+    /// Spin the model at the given speed (rad/s) [default: 0]
+    #[arg(long, value_name = "SPEED", value_parser = finite_f32, allow_negative_numbers = true)]
+    pub spin: Option<f32>,
 
-    /// Target frames per second
-    #[arg(short, long, default_value_t = 60, value_parser = value_parser!(u32).range(1..), allow_negative_numbers = true)]
-    pub fps: u32,
+    /// Target frames per second [default: 60]
+    #[arg(short, long, value_parser = value_parser!(u32).range(1..), allow_negative_numbers = true)]
+    pub fps: Option<u32>,
 
     /// Disable lighting calculations
-    #[arg(long)]
-    pub no_lighting: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", hide_possible_values = true)]
+    pub no_lighting: Option<bool>,
 
     /// Enable first-person camera controls
-    #[arg(long)]
-    pub keyboard_controls: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", hide_possible_values = true)]
+    pub keyboard_controls: Option<bool>,
 
     /// With --keyboard-controls, read held keys from the keyboard itself when
     /// the terminal can't report releases, like Neovim's or tmux. Linux and
     /// macOS only, and it needs permission to read every keystroke: the input
     /// group on Linux, Input Monitoring on macOS.
-    #[arg(long, requires = "keyboard_controls")]
-    pub raw_keyboard: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", hide_possible_values = true)]
+    pub raw_keyboard: Option<bool>,
 
     /// Enable mouse drag to orbit the model
-    #[arg(long)]
-    pub mouse_orbit: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", hide_possible_values = true)]
+    pub mouse_orbit: Option<bool>,
 
-    /// Mouse drag sensitivity
-    #[arg(long, value_name = "S", default_value_t = 0.02, value_parser = positive_f32, allow_negative_numbers = true)]
-    pub mouse_sensitivity: f32,
+    /// Mouse drag sensitivity [default: 0.02]
+    #[arg(long, value_name = "S", value_parser = positive_f32, allow_negative_numbers = true)]
+    pub mouse_sensitivity: Option<f32>,
 
     /// Show status bar
-    #[arg(short, long)]
-    pub status_bar: bool,
+    #[arg(short, long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", hide_possible_values = true)]
+    pub status_bar: Option<bool>,
 
     /// Use Sixel graphics
     #[arg(short = 'S', long, group = "output_mode")]
@@ -113,8 +96,8 @@ pub struct Args {
 
     /// Send Kitty frames through shared memory without asking the terminal
     /// first. Falls back to inline frames if the terminal doesn't read them.
-    #[arg(long)]
-    pub kitty_shared_memory: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", hide_possible_values = true)]
+    pub kitty_shared_memory: Option<bool>,
 
     /// Kitty image id, so dcat's image doesn't replace another program's
     /// [default: 1, or none for --once]
@@ -142,6 +125,18 @@ pub struct Args {
     #[arg(long, value_name = "PATH", conflicts_with = "once")]
     pub image: Option<PathBuf>,
 
+    /// Read settings from this file instead of the usual config file
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Don't read a config file
+    #[arg(long, conflicts_with = "config")]
+    pub no_config: bool,
+
+    /// Print a config file with every setting and its default, and exit
+    #[arg(long)]
+    pub print_config: bool,
+
     /// Display controls
     #[arg(long)]
     pub controls: bool,
@@ -153,7 +148,6 @@ pub struct Args {
 }
 
 impl Args {
-    // The output mode forced on the command line, if any
     pub fn output_mode(&self) -> Option<OutputMode> {
         [
             (self.sixel, OutputMode::Sixel),
@@ -165,25 +159,9 @@ impl Args {
         .into_iter()
         .find_map(|(set, mode)| set.then_some(mode))
     }
-
-    // The forced output mode, or else the best the terminal supports
-    pub fn chosen_output_mode(&self) -> OutputMode {
-        self.output_mode().unwrap_or_else(termblit::detect)
-    }
-
-    pub fn terminal_options(&self) -> termblit::Options {
-        termblit::Options {
-            cell_size: self.cell_size,
-            kitty_image_id: self.kitty_image_id,
-            kitty_shared_memory: self.kitty_shared_memory,
-            mouse_capture: self.mouse_orbit,
-            key_releases: self.keyboard_controls,
-            diff_frames: false,
-        }
-    }
 }
 
-fn cell_size(value: &str) -> Result<(u32, u32), String> {
+pub fn parse_cell_size(value: &str) -> Result<(u32, u32), String> {
     let invalid = || format!("expected WIDTHxHEIGHT in pixels, like 9x18: {value}");
     let (width, height) = value.split_once('x').ok_or_else(invalid)?;
     match (width.parse(), height.parse()) {
@@ -192,22 +170,32 @@ fn cell_size(value: &str) -> Result<(u32, u32), String> {
     }
 }
 
-fn finite_f32(value: &str) -> Result<f32, String> {
-    let parsed: f32 = value
-        .parse()
-        .map_err(|_| format!("invalid number: {value}"))?;
-    if !parsed.is_finite() {
+pub fn finite(value: f32) -> Result<f32, String> {
+    if !value.is_finite() {
         return Err(format!("number must be finite: {value}"));
     }
-    Ok(parsed)
+    Ok(value)
+}
+
+pub fn positive(value: f32) -> Result<f32, String> {
+    if finite(value)? <= 0.0 {
+        return Err(format!("must be greater than 0: {value}"));
+    }
+    Ok(value)
+}
+
+fn parse_f32(value: &str) -> Result<f32, String> {
+    value
+        .parse()
+        .map_err(|_| format!("invalid number: {value}"))
+}
+
+fn finite_f32(value: &str) -> Result<f32, String> {
+    finite(parse_f32(value)?)
 }
 
 fn positive_f32(value: &str) -> Result<f32, String> {
-    let parsed = finite_f32(value)?;
-    if parsed <= 0.0 {
-        return Err(format!("must be greater than 0: {value}"));
-    }
-    Ok(parsed)
+    positive(parse_f32(value)?)
 }
 
 #[cfg(test)]
@@ -235,12 +223,12 @@ mod tests {
         assert_eq!(args.width, None);
         assert_eq!(args.height, None);
         assert_eq!(args.camera_distance, None);
-        assert_eq!(args.model_scale, 1.0);
-        assert_eq!(args.spin, 0.0);
-        assert_eq!(args.fps, 60);
-        assert_eq!(args.mouse_sensitivity, 0.02);
-        assert!(!args.status_bar);
-        assert!(!args.kitty_shared_memory);
+        assert_eq!(args.model_scale, None);
+        assert_eq!(args.spin, None);
+        assert_eq!(args.fps, None);
+        assert_eq!(args.mouse_sensitivity, None);
+        assert_eq!(args.status_bar, None);
+        assert_eq!(args.kitty_shared_memory, None);
         assert_eq!(args.kitty_image_id, None);
         assert_eq!(args.output_mode(), None);
     }
@@ -280,12 +268,15 @@ mod tests {
         assert_eq!(args.normal_map, Some(PathBuf::from("normal.png")));
         assert_eq!((args.width, args.height), (Some(320), Some(240)));
         assert_eq!(args.camera_distance, Some(4.5));
-        assert_eq!(args.model_scale, 2.0);
-        assert_eq!(args.spin, -1.5);
-        assert_eq!(args.fps, 30);
-        assert!(args.no_lighting && args.keyboard_controls && args.mouse_orbit && args.status_bar);
-        assert_eq!(args.mouse_sensitivity, 0.1);
-        assert!(args.kitty_shared_memory);
+        assert_eq!(args.model_scale, Some(2.0));
+        assert_eq!(args.spin, Some(-1.5));
+        assert_eq!(args.fps, Some(30));
+        assert_eq!(args.no_lighting, Some(true));
+        assert_eq!(args.keyboard_controls, Some(true));
+        assert_eq!(args.mouse_orbit, Some(true));
+        assert_eq!(args.status_bar, Some(true));
+        assert_eq!(args.mouse_sensitivity, Some(0.1));
+        assert_eq!(args.kitty_shared_memory, Some(true));
         assert_eq!(args.kitty_image_id, Some(2147483000));
     }
 
@@ -335,13 +326,28 @@ mod tests {
     }
 
     #[test]
-    fn raw_keyboard_needs_keyboard_controls() {
+    fn switches_can_be_turned_off() {
+        let args = parse(&["--status-bar=false", "--mouse-orbit=true", "m.glb"]).unwrap();
+        assert_eq!(args.status_bar, Some(false));
+        assert_eq!(args.mouse_orbit, Some(true));
+        assert_eq!(parse_err(&["-s=no", "m.glb"]), ErrorKind::InvalidValue);
+
+        // -s doesn't take what follows as a value
+        let args = parse(&["-sT", "true"]).unwrap();
+        assert_eq!(args.status_bar, Some(true));
+        assert!(args.truecolor_characters);
+        assert_eq!(args.model_path, Some(PathBuf::from("true")));
+    }
+
+    #[test]
+    fn config_options() {
+        assert!(parse(&["--print-config"]).unwrap().print_config);
+        let args = parse(&["--config", "a.toml", "m.glb"]).unwrap();
+        assert_eq!(args.config, Some(PathBuf::from("a.toml")));
         assert_eq!(
-            parse_err(&["--raw-keyboard", "m.glb"]),
-            ErrorKind::MissingRequiredArgument
+            parse_err(&["--config", "a.toml", "--no-config", "m.glb"]),
+            ErrorKind::ArgumentConflict
         );
-        let args = parse(&["--keyboard-controls", "--raw-keyboard", "m.glb"]).unwrap();
-        assert!(args.raw_keyboard);
     }
 
     #[test]
@@ -363,7 +369,6 @@ mod tests {
             parse(&["--cell-size", "9x18", "m.glb"]).unwrap().cell_size,
             Some((9, 18))
         );
-        // It sizes the frame from the terminal, which a fixed size overrides
         assert_eq!(
             parse_err(&["--cell-size", "9x18", "-W", "10", "-H", "10", "m.glb"]),
             ErrorKind::ArgumentConflict

@@ -4,16 +4,19 @@ use clap::Parser;
 
 use crate::{
     app::App,
-    cli::{Args, CONTROLS},
+    cli::Args,
+    config::{Config, DEFAULT_CONFIG},
 };
 
 pub mod animation;
 pub mod app;
 pub mod camera;
 pub mod cli;
+pub mod config;
 pub mod gpu_memory;
 pub mod gpu_model;
 pub mod input;
+pub mod keys;
 pub mod model;
 pub mod profile;
 pub mod renderer;
@@ -24,22 +27,33 @@ fn main() -> ExitCode {
     profile::start();
     profiling::register_thread!();
 
+    if args.print_config {
+        print!("{DEFAULT_CONFIG}");
+        return ExitCode::SUCCESS;
+    }
+    let config = match Config::load(&args) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("dcat: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     if args.controls {
-        print!("{CONTROLS}");
+        print!("{}", config.describe_controls());
         return ExitCode::SUCCESS;
     }
     if args.detect_output {
-        println!("{}", args.chosen_output_mode().name());
+        println!("{}", config.chosen_output_mode().name());
         return ExitCode::SUCCESS;
     }
 
-    // The terminal is restored when the app drops, so errors print on the normal screen
+    // Dropping the app restores the terminal, so errors print normally
     let result = if let Some(path) = &args.image {
-        app::save_image(&args, path)
+        app::save_image(&args, &config, path)
     } else if args.once {
-        app::print_once(&args)
+        app::print_once(&args, &config)
     } else {
-        App::new(args).and_then(|mut app| app.run())
+        App::new(args, config).and_then(|mut app| app.run())
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

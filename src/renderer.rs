@@ -51,13 +51,11 @@ const INSTANCE_ATTRIBUTES: [VertexAttribute; 7] = vertex_attr_array![
     11 => Float32x3,
 ];
 
-// Ambient light from above and below
 const HEMISPHERE_SKY_COLOR: [f32; 4] = [0.50, 0.50, 0.52, 0.0];
 const HEMISPHERE_GROUND_COLOR: [f32; 4] = [0.18, 0.16, 0.14, 0.0];
 const FILL_LIGHT_INTENSITY: f32 = 0.18;
 const RIM_LIGHT_INTENSITY: f32 = 0.22;
 
-// Per-frame scene parameters
 pub struct FrameParams<'a> {
     pub view_projection: Mat4,
     pub model: Mat4,
@@ -65,8 +63,15 @@ pub struct FrameParams<'a> {
     // Direction towards the key light
     pub light_direction: Vec3,
     pub lighting: bool,
-    // Bone matrices posing an animated model; empty for static models
+    // sRGB
+    pub background: [u8; 3],
+    // Empty for static models
     pub bones: &'a [Mat4],
+}
+
+fn clear_color(background: [u8; 3]) -> Color {
+    let [r, g, b] = background.map(|channel| f64::from(channel) / 255.0);
+    Color { r, g, b, a: 1.0 }
 }
 
 #[repr(C)]
@@ -89,8 +94,7 @@ struct FrameUniforms {
 impl FrameUniforms {
     fn new(params: &FrameParams, use_triplanar_mapping: bool) -> Self {
         let light = params.light_direction.normalize_or(Vec3::Y);
-        // Fill and rim lights follow the key light, so lighting stays balanced
-        // as the camera moves
+        // Fill and rim lights follow the key light
         let fill = Vec3::new(-light.x, -light.y - 0.2, -light.z).normalize_or(Vec3::NEG_Y);
         let rim = -light;
 
@@ -126,7 +130,6 @@ pub struct Renderer {
     frame_bind_group: BindGroup,
 }
 
-// Resources whose size follows the output resolution
 struct Targets {
     render_texture: Texture,
     render_texture_view: TextureView,
@@ -142,13 +145,11 @@ impl Renderer {
         let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
         let adapter = instance
             .request_adapter(&RequestAdapterOptions {
-                // Prefer a discrete GPU where there is a choice
                 power_preference: PowerPreference::HighPerformance,
                 ..Default::default()
             })
             .await
-            // wgpu already falls back to a software renderer when there is no
-            // GPU, so this means neither was found
+            // wgpu already tried a software renderer
             .map_err(|error| {
                 format!(
                     "{error}. Without a GPU, dcat needs a software renderer, \
@@ -166,7 +167,7 @@ impl Renderer {
             .request_device(&DeviceDescriptor {
                 label: Some("Device"),
                 required_features: adapter.features() & Features::POLYGON_MODE_LINE,
-                // Everything the GPU can do, as wgpu's defaults rule out large models
+                // wgpu's defaults rule out large models
                 required_limits: adapter.limits(),
                 ..Default::default()
             })
@@ -213,7 +214,6 @@ impl Renderer {
             )
         };
         let opaque_pipeline = pipeline("Opaque Pipeline", PolygonMode::Fill, true);
-        // Transparent surfaces don't hide what's drawn behind them later
         let blend_pipeline = pipeline("Blend Pipeline", PolygonMode::Fill, false);
         let wireframe_pipeline = device
             .features()
@@ -270,8 +270,7 @@ impl Renderer {
         Ok(())
     }
 
-    // Switch between filled and wireframe drawing. Stays filled if the GPU
-    // can't draw lines.
+    // Stays filled if the GPU can't draw lines
     pub fn toggle_wireframe(&mut self) {
         self.wireframe = !self.wireframe && self.wireframe_pipeline.is_some();
     }
@@ -280,8 +279,6 @@ impl Renderer {
         self.wireframe
     }
 
-    // Render a frame and read it back into `pixels` as tightly packed RGBA,
-    // reusing the buffer's allocation
     pub fn render_into(
         &self,
         params: &FrameParams,
@@ -315,7 +312,7 @@ impl Renderer {
                         depth_slice: None,
                         resolve_target: None,
                         ops: Operations {
-                            load: LoadOp::Clear(Color::BLACK),
+                            load: LoadOp::Clear(clear_color(params.background)),
                             store: StoreOp::Store,
                         },
                     })],
@@ -333,7 +330,6 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 render_pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                // Wireframe shows blended parts as lines too
                 let blend_pipeline = match (&self.wireframe_pipeline, self.wireframe) {
                     (Some(wireframe), true) => wireframe,
                     _ => &self.blend_pipeline,
@@ -381,7 +377,7 @@ impl Renderer {
         }
         {
             profiling::scope!("Readback copy");
-            // Rows are padded to the copy alignment; keep only the pixels
+            // Rows are padded to the copy alignment
             let mapped = buffer_slice.get_mapped_range()?;
             let row_bytes = targets.width as usize * 4;
             pixels.clear();
@@ -511,7 +507,6 @@ impl Targets {
             })
         };
 
-        // Color screen
         let render_texture = create_texture(
             "Render Texture",
             COLOR_FORMAT,
@@ -519,7 +514,6 @@ impl Targets {
         )?;
         let render_texture_view = render_texture.create_view(&TextureViewDescriptor::default());
 
-        // Depth screen
         let depth_texture = create_texture(
             "Depth Texture",
             DEPTH_FORMAT,

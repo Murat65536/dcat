@@ -6,38 +6,34 @@ use glam::{
     camera::rh::{proj::directx, view},
 };
 
-// Across the shorter side of the window
-const FOV_DEGREES: f32 = 60.0;
 const NEAR_PLANE: f32 = 0.01;
 const MAX_PITCH: f32 = FRAC_PI_2 - 0.01;
 const MIN_ORBIT_DISTANCE: f32 = 0.1;
 // Zoom and pan move further per step the further the camera is from its target
 const DISTANCE_SCALING_POWER: f32 = 1.25;
 
-// Where the camera starts, looking at the origin from slightly above and to the
-// side. The model's diagonal is one unit long there, before --model-scale.
+// With the model's diagonal one unit long
 const START_POSITION: Vec3 = Vec3::new(0.3, 0.2, 1.2);
 
 #[derive(Clone, Debug)]
 pub struct Camera {
     pub position: Vec3,
     pub target: Vec3,
-    // Vertical, as the projection takes it
-    fov: f32,
+    // In radians, across the shorter side of the window
+    field_of_view: f32,
     aspect: f32,
     yaw: f32,
     pitch: f32,
 }
 
 impl Camera {
-    pub fn new(position: Vec3, target: Vec3, width: u32, height: u32) -> Self {
+    pub fn new(position: Vec3, target: Vec3, field_of_view: f32, width: u32, height: u32) -> Self {
         let direction = (target - position).normalize_or_zero();
-        let aspect = width as f32 / height as f32;
         Self {
             position,
             target,
-            fov: vertical_fov(aspect),
-            aspect,
+            field_of_view,
+            aspect: width as f32 / height as f32,
             yaw: direction.z.atan2(direction.x),
             pitch: direction.y.asin(),
         }
@@ -45,7 +41,6 @@ impl Camera {
 
     pub fn set_viewport(&mut self, width: u32, height: u32) {
         self.aspect = width as f32 / height as f32;
-        self.fov = vertical_fov(self.aspect);
     }
 
     pub fn view_matrix(&self) -> Mat4 {
@@ -53,13 +48,20 @@ impl Camera {
     }
 
     pub fn projection_matrix(&self) -> Mat4 {
-        // Reversed depth (1 at the near plane, approaching 0 with distance)
-        // keeps precision far away, and with no far plane nothing is clipped
-        // however far the camera moves. wgpu's clip space matches DirectX's.
-        directx::perspective_infinite_reverse(self.fov, self.aspect, NEAR_PLANE)
+        // Reversed depth stays precise far away, and without a far plane nothing
+        // is clipped. wgpu's clip space matches DirectX's.
+        directx::perspective_infinite_reverse(self.vertical_fov(), self.aspect, NEAR_PLANE)
     }
 
-    // Unit vector the camera looks along, from its yaw and pitch
+    // Taller in narrow windows, so the model still fits
+    fn vertical_fov(&self) -> f32 {
+        if self.aspect < 1.0 {
+            2.0 * ((self.field_of_view / 2.0).tan() / self.aspect).atan()
+        } else {
+            self.field_of_view
+        }
+    }
+
     pub fn forward(&self) -> Vec3 {
         Vec3::new(
             self.yaw.cos() * self.pitch.cos(),
@@ -84,7 +86,7 @@ impl Camera {
             .normalize_or_zero()
     }
 
-    // Move along the view direction projected onto the ground plane
+    // Along the ground plane
     pub fn move_forward(&mut self, distance: f32) {
         let horizontal_forward = Vec3::Y.cross(self.right()).normalize_or_zero();
         self.translate(horizontal_forward * distance);
@@ -98,7 +100,6 @@ impl Camera {
         self.translate(Vec3::Y * distance);
     }
 
-    // Turn the camera in place (first-person look)
     pub fn rotate(&mut self, yaw_delta: f32, pitch_delta: f32) {
         self.add_angles(yaw_delta, pitch_delta);
 
@@ -109,7 +110,6 @@ impl Camera {
         self.target = self.position + self.forward() * distance;
     }
 
-    // Swing the camera around its target
     pub fn orbit(&mut self, yaw_delta: f32, pitch_delta: f32) {
         self.add_angles(yaw_delta, pitch_delta);
         self.set_orbit_distance(self.distance());
@@ -121,7 +121,6 @@ impl Camera {
         self.set_orbit_distance(distance.max(MIN_ORBIT_DISTANCE));
     }
 
-    // Slide the camera and target together in the view plane
     pub fn pan(&mut self, dx: f32, dy: f32) {
         let scale = self.distance().powf(DISTANCE_SCALING_POWER);
         let forward = (self.target - self.position).normalize_or_zero();
@@ -140,18 +139,6 @@ impl Camera {
     }
 }
 
-// The vertical field of view that covers FOV_DEGREES across the shorter side, so
-// a narrow window shows as much of the model as a wide one
-fn vertical_fov(aspect: f32) -> f32 {
-    let fov = FOV_DEGREES.to_radians();
-    if aspect < 1.0 {
-        2.0 * ((fov / 2.0).tan() / aspect).atan()
-    } else {
-        fov
-    }
-}
-
-// Where the camera starts, at the given distance from the origin if any
 pub fn start_position(camera_distance: Option<f32>) -> Vec3 {
     match camera_distance {
         Some(distance) => START_POSITION.normalize() * distance,
@@ -159,9 +146,7 @@ pub fn start_position(camera_distance: Option<f32>) -> Vec3 {
     }
 }
 
-// Initial placement of the model, derived from its bounds.
-// The model is centered on the origin and scaled so its diagonal equals the
-// requested model scale.
+// Centers the model and scales its diagonal to the model scale
 pub struct Framing {
     center: Vec3,
     diagonal: f32,
@@ -205,12 +190,12 @@ mod tests {
     use asset_importer::Vector3D;
 
     const EPSILON: f32 = 1e-4;
+    const FIELD_OF_VIEW: f32 = 60.0_f32.to_radians();
 
     fn camera() -> Camera {
-        Camera::new(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, 80, 48)
+        Camera::new(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, FIELD_OF_VIEW, 80, 48)
     }
 
-    // Depth of a point `distance` ahead of a camera at the origin
     fn depth_at(camera: &Camera, distance: f32) -> f32 {
         let clip = camera.projection_matrix()
             * camera.view_matrix()
@@ -221,10 +206,9 @@ mod tests {
 
     #[test]
     fn depth_is_reversed_and_never_clipped() {
-        let camera = Camera::new(Vec3::ZERO, Vec3::NEG_Z, 80, 48);
+        let camera = Camera::new(Vec3::ZERO, Vec3::NEG_Z, FIELD_OF_VIEW, 80, 48);
         assert!((depth_at(&camera, NEAR_PLANE) - 1.0).abs() < 1e-6);
 
-        // Farther points get smaller depth, and none leave the 0..1 range
         let mut previous = 1.0;
         for distance in [1.0, 50.0, 150.0, 1000.0, 1e5] {
             let depth = depth_at(&camera, distance);
@@ -308,7 +292,6 @@ mod tests {
         let framing = Framing::from_bounds(&bounds);
         let model = framing.model_matrix(Mat4::IDENTITY, 2.0);
 
-        // Center maps to the origin and the diagonal to the requested scale
         assert!(
             model
                 .transform_point3(Vec3::new(2.0, 3.0, 3.0))
@@ -319,13 +302,18 @@ mod tests {
         assert!((min.distance(max) - 2.0).abs() < EPSILON);
     }
 
-    // The furthest the model reaches from the middle of the window, which its
-    // edges are 1 away from
+    // Above 1 is outside the window
     fn screen_extent(size: Vec3, model_scale: f32, width: u32, height: u32) -> f32 {
         let half = size * 0.5;
         let bounds = AABB::new((-half).into(), half.into());
         let model = Framing::from_bounds(&bounds).model_matrix(Mat4::IDENTITY, model_scale);
-        let camera = Camera::new(start_position(None), Vec3::ZERO, width, height);
+        let camera = Camera::new(
+            start_position(None),
+            Vec3::ZERO,
+            FIELD_OF_VIEW,
+            width,
+            height,
+        );
         let transform = camera.projection_matrix() * camera.view_matrix() * model;
         (0..8)
             .map(|corner| {
@@ -354,9 +342,9 @@ mod tests {
 
     #[test]
     fn resizing_updates_the_field_of_view() {
-        let mut resized = Camera::new(start_position(None), Vec3::ZERO, 200, 100);
+        let mut resized = Camera::new(start_position(None), Vec3::ZERO, FIELD_OF_VIEW, 200, 100);
         resized.set_viewport(100, 200);
-        let narrow = Camera::new(start_position(None), Vec3::ZERO, 100, 200);
+        let narrow = Camera::new(start_position(None), Vec3::ZERO, FIELD_OF_VIEW, 100, 200);
         assert_eq!(resized.projection_matrix(), narrow.projection_matrix());
     }
 

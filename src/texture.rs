@@ -2,7 +2,6 @@ use std::path::Path;
 
 use image::{RgbaImage, imageops::FilterType};
 
-// Decoded RGBA8 image ready for upload
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextureImage {
     pub width: u32,
@@ -19,13 +18,11 @@ impl TextureImage {
         }
     }
 
-    // Used when a material has no diffuse texture or it fails to load. It's
-    // multiplied by the material's color, so white leaves that unchanged.
+    // White, as it's multiplied by the material's color
     pub fn default_diffuse() -> Self {
         Self::solid([255, 255, 255, 255])
     }
 
-    // Normal map that leaves surface normals unchanged
     pub fn flat_normal() -> Self {
         Self::solid([127, 127, 255, 255])
     }
@@ -56,7 +53,6 @@ impl TextureImage {
             .any(|pixel| pixel[3] < 255)
     }
 
-    // Shrink to fit within max_dimension on both axes, keeping the aspect ratio
     pub fn fit_within(self, max_dimension: u32) -> Self {
         if self.width <= max_dimension && self.height <= max_dimension {
             return self;
@@ -68,11 +64,9 @@ impl TextureImage {
         self.resized(width, height)
     }
 
-    // This image with the opacity another one holds as its alpha. That's the
-    // other's own alpha if it uses it, or else its brightness.
+    // The other image's alpha if it uses it, or else its brightness
     pub fn with_opacity(self, opacity: Self) -> Self {
         let from_alpha = opacity.has_transparency();
-        // Keep the detail of both
         let width = self.width.max(opacity.width);
         let height = self.height.max(opacity.height);
         let mut image = self.resized(width, height);
@@ -149,7 +143,6 @@ mod tests {
             pixels: pixels.concat(),
         };
 
-        // From the brightness of a greyscale map, at the larger size of the two
         let color = TextureImage::solid([10, 20, 30, 255]);
         let grey = row(&[[0, 0, 0, 255], [90, 90, 90, 255]]);
         let combined = color.clone().with_opacity(grey);
@@ -158,7 +151,6 @@ mod tests {
         assert_eq!(combined.pixels[4..7], [10, 20, 30]);
         assert_eq!(alphas(&combined), [0, 90]);
 
-        // From alpha where there is some
         let with_alpha = row(&[[200, 200, 200, 40], [200, 200, 200, 255]]);
         assert_eq!(alphas(&color.with_opacity(with_alpha)), [40, 255]);
     }

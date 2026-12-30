@@ -1,6 +1,5 @@
 struct FrameUniforms {
     view_projection: mat4x4<f32>,
-    // Whole-model transform (framing, spin, up axis)
     model: mat4x4<f32>,
     camera_position: vec3<f32>,
     enable_lighting: u32,
@@ -12,7 +11,6 @@ struct FrameUniforms {
     // xyz = direction, w = intensity
     fill_light: vec4<f32>,
     rim_light: vec4<f32>,
-    // Nonzero when vertices are posed by the bone matrices
     animated: u32,
 }
 
@@ -79,12 +77,10 @@ fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
         instance.model_3,
     );
     let instance_normal = mat3x3<f32>(instance.normal_0, instance.normal_1, instance.normal_2);
-    // The whole-model transform is a rotation and uniform scale, so it can
-    // transform normals directly.
+    // Only rotation and uniform scale, so it can transform normals
     let frame_rotation = upper_3x3(frame.model);
     let instance_rotation = upper_3x3(instance_model);
 
-    // Blend the vertex's bone matrices by weight
     var skin = mat4x4<f32>(
         vec4<f32>(1.0, 0.0, 0.0, 0.0),
         vec4<f32>(0.0, 1.0, 0.0, 0.0),
@@ -123,15 +119,14 @@ fn apply_tone_mapping_and_gamma(hdr_color: vec3<f32>) -> vec3<f32> {
     return pow(mapped, vec3<f32>(1.0 / gamma));
 }
 
-// The sRGB encoding textures are decoded from, so an unlit one keeps its exact colors
+// Exact, so unlit textures keep their colors
 fn encode_srgb(color: vec3<f32>) -> vec3<f32> {
     let clamped = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
     let curve = 1.055 * pow(clamped, vec3<f32>(1.0 / 2.4)) - 0.055;
     return select(curve, clamped * 12.92, clamped <= vec3<f32>(0.0031308));
 }
 
-// Project the texture along each world axis and blend by the surface normal,
-// for models without texture coordinates
+// For models without texture coordinates
 fn triplanar_color(world_position: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     var weights = pow(abs(normal), vec3<f32>(4.0));
     weights = weights / (weights.x + weights.y + weights.z);
@@ -180,7 +175,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let view_direction = normalize(frame.camera_position - in.world_position);
     let key_diffuse = max(dot(n, light_direction), 0.0);
 
-    // Hemisphere ambient: blend from ground to sky as the surface faces up
+    // Hemisphere ambient
     let hemisphere_blend = dot(n, vec3<f32>(0.0, 1.0, 0.0)) * 0.5 + 0.5;
     let ambient_color = mix(
         frame.hemisphere_ground_color.rgb,
@@ -188,15 +183,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         hemisphere_blend
     );
 
-    // Fill light, diffuse only
+    // Fill light
     let fill_diffuse = max(dot(n, normalize(frame.fill_light.xyz)), 0.0) * frame.fill_light.w;
 
-    // Rim light on edges facing away from the viewer
+    // Rim light
     let rim_edge = 1.0 - max(dot(n, view_direction), 0.0);
     let rim_facing = max(dot(n, normalize(frame.rim_light.xyz)), 0.0);
     let rim = pow(rim_edge, 3.0) * rim_facing * frame.rim_light.w;
 
-    // Specular, key light only
+    // Specular
     var specular_strength = clamp(material.specular_strength, 0.0, 1.0);
     var shininess = clamp(material.shininess, 8.0, 256.0);
     if material.use_diffuse_alpha_as_luster != 0u {

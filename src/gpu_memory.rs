@@ -1,5 +1,4 @@
-// Allocations whose size depends on the model or the output resolution. wgpu
-// panics when the GPU can't make them, so these report it as an error instead.
+// wgpu panics when the GPU can't allocate, so these return errors instead
 
 use pollster::block_on;
 use wgpu::{
@@ -12,7 +11,6 @@ pub fn padded_row_bytes(width: u32) -> u64 {
     (u64::from(width) * 4).next_multiple_of(u64::from(COPY_BYTES_PER_ROW_ALIGNMENT))
 }
 
-// Check that the GPU can render and read back a frame of this size
 pub fn check_frame_size(width: u32, height: u32, limits: &Limits) -> Result<(), String> {
     let max = limits.max_texture_dimension_2d;
     if width > max || height > max {
@@ -31,7 +29,6 @@ pub fn check_frame_size(width: u32, height: u32, limits: &Limits) -> Result<(), 
     Ok(())
 }
 
-// Check that part of a model, like its vertices, fits in a buffer
 fn check_model_buffer(part: &str, bytes: u64, limits: &Limits) -> Result<(), String> {
     if bytes > limits.max_buffer_size {
         return Err(format!(
@@ -43,8 +40,7 @@ fn check_model_buffer(part: &str, bytes: u64, limits: &Limits) -> Result<(), Str
     Ok(())
 }
 
-// Do one step that takes GPU memory, failing if there isn't enough. Anything it
-// creates is unusable then, so filling it has to be a separate step.
+// After an error, whatever `create` made is unusable
 pub fn allocate<T>(device: &Device, what: &str, step: impl FnOnce() -> T) -> Result<T, String> {
     let scope = device.push_error_scope(ErrorFilter::OutOfMemory);
     let result = step();
@@ -54,7 +50,6 @@ pub fn allocate<T>(device: &Device, what: &str, step: impl FnOnce() -> T) -> Res
     }
 }
 
-// Upload part of a model, like its vertices, to a buffer of its own
 pub fn upload_model_buffer(
     device: &Device,
     part: &str,

@@ -1,16 +1,12 @@
 // Optional Tracy profiling, built with `cargo build --release --features tracy`.
-//
-// Zones use the `profiling` crate's macros, which compile to nothing without
-// the feature and, with it, also enable wgpu's own zones. Connect with a Tracy
-// 0.13 viewer; data is only collected while it is connected.
+// Needs a Tracy 0.13 viewer.
 
-// Start the Tracy client. Must run before any zone, which panics without a client.
+// Must run before any zone, which panics without a client
 pub fn start() {
     #[cfg(feature = "tracy")]
     tracy_client::Client::start();
 }
 
-// Record a value on a named Tracy plot
 macro_rules! plot {
     ($name:literal, $value:expr) => {{
         #[cfg(feature = "tracy")]

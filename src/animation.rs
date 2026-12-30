@@ -5,39 +5,31 @@ use glam::{Mat4, Quat, Vec3};
 
 // Bone matrices the shader holds: 1024 4x4 matrices fill a 64 KiB uniform buffer
 pub const MAX_BONES: usize = 1024;
-// Assumed when a file doesn't give a rate
 const DEFAULT_TICKS_PER_SECOND: f32 = 25.0;
 
-// A node of the scene hierarchy with its rest pose
 struct SkeletonNode {
     parent: Option<usize>,
     rest: Mat4,
-    // The rest pose split up, for animations that only key some components
     translation: Vec3,
     rotation: Quat,
     scale: Vec3,
 }
 
 struct Bone {
-    // The node that moves the bone, if the hierarchy has one by its name
     node: Option<usize>,
-    // From mesh space into the bone's space at bind time
     offset: Mat4,
 }
 
-// The scene's node hierarchy and the bones that hang off it. Nodes are stored
-// parents first, so global transforms come out of a single pass.
+// Nodes are stored parents first
 pub struct Skeleton {
     nodes: Vec<SkeletonNode>,
     node_by_name: HashMap<String, usize>,
     bones: Vec<Bone>,
-    // The bones each node moves. There can be several, as skins can share a
-    // node but bind it at different offsets.
+    // Several, as skins can bind a node at different offsets
     bones_by_node: HashMap<Option<usize>, Vec<usize>>,
 }
 
 impl Skeleton {
-    // The skeleton of a scene, and the scene's nodes in the skeleton's order
     pub fn from_scene(root: Node) -> (Self, Vec<Node>) {
         let mut nodes = Vec::new();
         let mut skeleton = Self {
@@ -68,18 +60,14 @@ impl Skeleton {
         (skeleton, nodes)
     }
 
-    // The bone moved by the node with this name, for vertices bound to it at
-    // the given offset
     pub fn bone_index(&mut self, name: &str, offset: Mat4) -> usize {
         self.add_bone(self.node_index(name), offset)
     }
 
-    // The bone that carries a rigid mesh along with the node that places it
     pub fn node_bone_index(&mut self, node: usize) -> usize {
         self.add_bone(Some(node), Mat4::IDENTITY)
     }
 
-    // The bone with this binding, added if it's new
     fn add_bone(&mut self, node: Option<usize>, offset: Mat4) -> usize {
         // Without a node to move it, a bone's offset is never used
         let offset = node.map_or(Mat4::IDENTITY, |_| offset);
@@ -104,7 +92,6 @@ impl Skeleton {
         self.node_by_name.get(name).copied()
     }
 
-    // Bone matrices at a time (in ticks) of an animation, or the rest pose
     pub fn pose(&self, animation: Option<(&Animation, f32)>, bones: &mut Vec<Mat4>) {
         let mut globals: Vec<Mat4> = Vec::with_capacity(self.nodes.len());
         for (index, node) in self.nodes.iter().enumerate() {
@@ -127,16 +114,13 @@ impl Skeleton {
     }
 }
 
-// Whether two bone offsets are the same up to rounding. The meshes of one
-// character often differ by that much, and would run out of bones if each
-// brought its own.
+// The meshes of one character often differ by rounding
 fn same_offset(a: Mat4, b: Mat4) -> bool {
     let close = |a: &[f32], b: &[f32]| {
         let size = a.iter().chain(b).fold(0.0f32, |max, x| max.max(x.abs()));
         a.iter().zip(b).all(|(a, b)| (a - b).abs() <= size * 1e-5)
     };
     let (a, b) = (a.to_cols_array(), b.to_cols_array());
-    // Rotation and scale, then position, which can be far larger
     close(&a[..12], &b[..12]) && close(&a[12..15], &b[12..15])
 }
 
@@ -145,7 +129,7 @@ struct Key<T> {
     value: T,
 }
 
-// Keyframes for one node; empty lists keep the node's rest value
+// Empty lists keep the rest value
 struct Channel {
     positions: Vec<Key<Vec3>>,
     rotations: Vec<Key<Quat>>,
@@ -162,8 +146,6 @@ impl Channel {
     }
 }
 
-// The value between the keys around `time`, holding the first and last keys
-// outside their range. None without keys.
 fn interpolate<T: Copy>(keys: &[Key<T>], time: f32, mix: fn(T, T, f32) -> T) -> Option<T> {
     let next = keys.partition_point(|key| key.time <= time);
     match (next.checked_sub(1).map(|i| &keys[i]), keys.get(next)) {
@@ -181,7 +163,6 @@ fn interpolate<T: Copy>(keys: &[Key<T>], time: f32, mix: fn(T, T, f32) -> T) -> 
     }
 }
 
-// Rotate the short way round between two orientations
 fn slerp_shortest(from: Quat, to: Quat, factor: f32) -> Quat {
     let to = if from.dot(to) < 0.0 { -to } else { to };
     from.slerp(to, factor).normalize()
@@ -192,7 +173,6 @@ pub struct Animation {
     // In ticks
     duration: f32,
     ticks_per_second: f32,
-    // The channel moving each skeleton node, if any
     channels: Vec<Option<Channel>>,
 }
 
@@ -237,8 +217,7 @@ impl Animation {
                     });
                 }
 
-                // Some exporters declare a longer duration than the keys
-                // cover, which would leave the model still at the end of each loop
+                // Some exporters declare a longer duration than the keys cover
                 let last_key = channels
                     .iter()
                     .flatten()
@@ -274,7 +253,6 @@ impl Animation {
     }
 }
 
-// Which animation plays and where in it
 pub struct AnimationPlayer {
     pub current: usize,
     // In ticks of the current animation
@@ -315,7 +293,6 @@ impl AnimationPlayer {
         self.playing = !self.playing;
     }
 
-    // Switch to the next or previous of `count` animations, from the start
     pub fn step(&mut self, forward: bool, count: usize) {
         if count == 0 {
             return;
@@ -382,7 +359,6 @@ mod tests {
             bones: Vec::new(),
             bones_by_node: HashMap::new(),
         };
-        // Offsets undo each bone's bind position
         skeleton.bone_index("arm", Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)));
         skeleton.bone_index("hand", Mat4::from_translation(Vec3::new(0.0, -2.0, 0.0)));
         skeleton
@@ -401,7 +377,6 @@ mod tests {
     #[test]
     fn rotating_a_parent_carries_its_children() {
         let skeleton = two_bone_skeleton();
-        // Bend the arm 90 degrees about Z over a 2 tick animation
         let mut channels: Vec<Option<Channel>> = (0..3).map(|_| None).collect();
         channels[1] = Some(Channel {
             positions: Vec::new(),
@@ -435,7 +410,6 @@ mod tests {
 
         let mut bones = Vec::new();
         skeleton.pose(Some((&animation, 2.0)), &mut bones);
-        // Missing position and scale keys keep the rest values
         let elbow = bones[0].transform_point3(Vec3::new(0.0, 1.0, 0.0));
         assert!(elbow.abs_diff_eq(Vec3::new(0.0, 1.0, 0.0), 1e-5), "{elbow}");
     }
@@ -447,7 +421,6 @@ mod tests {
         let mut bones = Vec::new();
         skeleton.pose(None, &mut bones);
         assert_eq!(bones[ghost], Mat4::IDENTITY);
-        // Asking again returns the same bone
         assert_eq!(skeleton.bone_index("ghost", Mat4::IDENTITY), ghost);
     }
 
@@ -455,15 +428,12 @@ mod tests {
     fn bones_differ_by_node_and_offset() {
         let mut skeleton = two_bone_skeleton();
         let count = skeleton.bone_count();
-        // The same binding is the same bone, even if it's rounded differently
         for y in [-1.0, -1.000001] {
             let bound = Mat4::from_translation(Vec3::new(0.0, y, 0.0));
             assert_eq!(skeleton.bone_index("arm", bound), 0);
         }
         assert_eq!(skeleton.bone_count(), count);
 
-        // Another skin can bind the node elsewhere, and a rigid mesh can hang
-        // off it, without either taking the first skin's offset
         let elsewhere = skeleton.bone_index("arm", Mat4::from_translation(Vec3::X));
         let rigid = skeleton.node_bone_index(1);
         assert_eq!(skeleton.node_bone_index(1), rigid);

@@ -3,12 +3,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossterm::event::{KeyCode, ModifierKeyCode};
 use input_query::{InputHandler, Snapshot};
 
-// Without release events a press counts as held for this long. It covers the
-// usual delay before key autorepeat starts, so holding a key moves smoothly.
-const FALLBACK_HOLD: Duration = Duration::from_millis(600);
+use crate::keys::{FirstPersonKeys, Key, Keys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HeldKey {
@@ -27,78 +24,35 @@ pub enum HeldKey {
     Precise,
 }
 
-impl HeldKey {
-    pub fn from_code(code: KeyCode) -> Option<Self> {
-        let key = match code {
-            KeyCode::Char(c) => match c.to_ascii_lowercase() {
-                'w' => Self::Forward,
-                's' => Self::Back,
-                'a' => Self::Left,
-                'd' => Self::Right,
-                ' ' => Self::Up,
-                'i' => Self::LookUp,
-                'k' => Self::LookDown,
-                'j' => Self::LookLeft,
-                'l' => Self::LookRight,
-                'v' => Self::Slower,
-                'b' => Self::Faster,
-                _ => return None,
-            },
-            KeyCode::Modifier(ModifierKeyCode::LeftShift | ModifierKeyCode::RightShift) => {
-                Self::Down
-            }
-            KeyCode::Modifier(ModifierKeyCode::LeftControl | ModifierKeyCode::RightControl) => {
-                Self::Precise
-            }
-            _ => return None,
-        };
-        Some(key)
-    }
-}
-
-impl HeldKey {
-    // The keys on the keyboard itself that hold this
-    fn device_keys(self) -> &'static [input_query::KeyCode] {
-        use input_query::KeyCode as Key;
-        match self {
-            Self::Forward => &[Key::KeyW],
-            Self::Back => &[Key::KeyS],
-            Self::Left => &[Key::KeyA],
-            Self::Right => &[Key::KeyD],
-            Self::Up => &[Key::KeySpace],
-            Self::Down => &[Key::KeyLeftShift, Key::KeyRightShift],
-            Self::LookUp => &[Key::KeyI],
-            Self::LookDown => &[Key::KeyK],
-            Self::LookLeft => &[Key::KeyJ],
-            Self::LookRight => &[Key::KeyL],
-            Self::Slower => &[Key::KeyV],
-            Self::Faster => &[Key::KeyB],
-            Self::Precise => &[Key::KeyLeftCtrl, Key::KeyRightCtrl],
-        }
-    }
-}
-
-// Keys currently held down, for continuous first-person movement
 pub struct HeldKeys {
-    pressed_at: HashMap<HeldKey, Instant>,
+    pressed_at: HashMap<Key, Instant>,
+    keys: FirstPersonKeys,
+    raw_keys: FirstPersonKeys,
     reports_releases: bool,
-    // The keyboard itself, read directly in place of the terminal's presses
-    // when it doesn't report releases
+    // How long a press counts as held without release events
+    fallback_hold: Duration,
+    // Read directly when the terminal doesn't report releases
     keyboard: Option<InputHandler>,
-    // The keyboard's keys this frame
     keyboard_keys: Option<Snapshot>,
 }
 
 impl HeldKeys {
-    pub fn new(reports_releases: bool, mut keyboard: Option<InputHandler>) -> Self {
-        // The keyboard sees keys whichever window has focus, so they only
-        // count once the terminal shows it has focus
+    pub fn new(
+        keys: &Keys,
+        fallback_hold: Duration,
+        reports_releases: bool,
+        mut keyboard: Option<InputHandler>,
+    ) -> Self {
+        // It sees keys whichever window has focus
         if let Some(keyboard) = &mut keyboard {
             keyboard.set_focused(false);
         }
         Self {
             pressed_at: HashMap::new(),
+            keys: keys.first_person.clone(),
+            raw_keys: keys.raw_keyboard.clone(),
             reports_releases,
+            fallback_hold,
             keyboard,
             keyboard_keys: None,
         }
@@ -110,25 +64,33 @@ impl HeldKeys {
         }
     }
 
-    // Called once a frame, before checking keys
+    // Call once a frame
     pub fn update(&mut self) {
         self.keyboard_keys = self.keyboard.as_ref().map(InputHandler::snapshot);
     }
 
-    pub fn press(&mut self, key: HeldKey, now: Instant) {
+    pub fn press(&mut self, key: Key, now: Instant) {
         self.pressed_at.insert(key, now);
     }
 
-    pub fn release(&mut self, key: HeldKey) {
+    pub fn release(&mut self, key: Key) {
         self.pressed_at.remove(&key);
     }
 
-    pub fn is_held(&self, key: HeldKey, now: Instant) -> bool {
-        if let Some(keys) = &self.keyboard_keys {
-            return key.device_keys().iter().any(|&code| keys.is_pressed(code));
+    pub fn is_held(&self, action: HeldKey, now: Instant) -> bool {
+        if let Some(pressed) = &self.keyboard_keys {
+            return self
+                .raw_keys
+                .keys(action)
+                .iter()
+                .filter_map(|key| key.device_keys())
+                .flatten()
+                .any(|&code| pressed.is_pressed(code));
         }
-        self.pressed_at.get(&key).is_some_and(|&pressed_at| {
-            self.reports_releases || now.duration_since(pressed_at) < FALLBACK_HOLD
+        self.keys.keys(action).iter().any(|key| {
+            self.pressed_at.get(key).is_some_and(|&pressed_at| {
+                self.reports_releases || now.duration_since(pressed_at) < self.fallback_hold
+            })
         })
     }
 }
@@ -136,46 +98,52 @@ impl HeldKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyCode;
 
-    #[test]
-    fn key_mapping_ignores_case() {
-        assert_eq!(
-            HeldKey::from_code(KeyCode::Char('w')),
-            Some(HeldKey::Forward)
-        );
-        assert_eq!(
-            HeldKey::from_code(KeyCode::Char('W')),
-            Some(HeldKey::Forward)
-        );
-        assert_eq!(HeldKey::from_code(KeyCode::Char(' ')), Some(HeldKey::Up));
-        assert_eq!(
-            HeldKey::from_code(KeyCode::Modifier(ModifierKeyCode::RightShift)),
-            Some(HeldKey::Down)
-        );
-        assert_eq!(HeldKey::from_code(KeyCode::Char('x')), None);
+    const HOLD: Duration = Duration::from_millis(600);
+
+    fn w() -> Key {
+        Key::from_code(KeyCode::Char('w'))
+    }
+
+    fn held_keys(reports_releases: bool, keyboard: Option<InputHandler>) -> HeldKeys {
+        HeldKeys::new(&Keys::default(), HOLD, reports_releases, keyboard)
     }
 
     #[test]
     fn held_until_released() {
         let start = Instant::now();
-        let mut keys = HeldKeys::new(true, None);
-        keys.press(HeldKey::Forward, start);
+        let mut keys = held_keys(true, None);
+        keys.press(w(), start);
         assert!(keys.is_held(HeldKey::Forward, start + Duration::from_secs(10)));
-        keys.release(HeldKey::Forward);
+        keys.release(w());
         assert!(!keys.is_held(HeldKey::Forward, start));
     }
 
     #[test]
     fn fallback_presses_expire() {
         let start = Instant::now();
-        let mut keys = HeldKeys::new(false, None);
-        keys.press(HeldKey::Forward, start);
-        assert!(keys.is_held(HeldKey::Forward, start + FALLBACK_HOLD / 2));
-        assert!(!keys.is_held(HeldKey::Forward, start + FALLBACK_HOLD));
+        let mut keys = held_keys(false, None);
+        keys.press(w(), start);
+        assert!(keys.is_held(HeldKey::Forward, start + HOLD / 2));
+        assert!(!keys.is_held(HeldKey::Forward, start + HOLD));
 
-        // Autorepeat refreshes the hold
-        keys.press(HeldKey::Forward, start + FALLBACK_HOLD / 2);
-        assert!(keys.is_held(HeldKey::Forward, start + FALLBACK_HOLD));
+        keys.press(w(), start + HOLD / 2);
+        assert!(keys.is_held(HeldKey::Forward, start + HOLD));
+    }
+
+    #[test]
+    fn any_key_for_an_action_holds_it() {
+        let now = Instant::now();
+        let mut keys = held_keys(true, None);
+        let up = Key::from_code(KeyCode::Up);
+        keys.keys.forward.0.push(up);
+        keys.press(w(), now);
+        keys.press(up, now);
+        keys.release(w());
+        assert!(keys.is_held(HeldKey::Forward, now));
+        keys.release(up);
+        assert!(!keys.is_held(HeldKey::Forward, now));
     }
 
     #[test]
@@ -185,10 +153,9 @@ mod tests {
             return;
         };
         let now = Instant::now();
-        let mut keys = HeldKeys::new(false, Some(keyboard));
-        // Until the terminal shows it has focus, the keyboard counts for nothing
+        let mut keys = held_keys(false, Some(keyboard));
         assert!(!keys.keyboard.as_ref().unwrap().is_focused());
-        keys.press(HeldKey::Forward, now);
+        keys.press(w(), now);
         keys.update();
         assert!(!keys.is_held(HeldKey::Forward, now));
 

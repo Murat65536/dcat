@@ -1,6 +1,5 @@
 use std::{
     error::Error,
-    f32::consts::PI,
     io,
     path::Path,
     sync::{
@@ -24,30 +23,18 @@ use crate::{
     animation::AnimationPlayer,
     camera::{Camera, Framing, start_position},
     cli::Args,
+    config::Config,
     input::{HeldKey, HeldKeys},
+    keys::{GeneralAction, Key, OrbitAction},
     model::{AnimationData, ModelData, TextureOverrides},
     profile,
     renderer::{FrameParams, Renderer},
 };
 
-// Orbit step per key press
-const ROTATION_AMOUNT: f32 = PI / 8.0;
-// Zoom step per key press or scroll notch
-const ZOOM_AMOUNT: f32 = 0.05;
-// First-person movement in units per second, adjustable with v/b
-const INITIAL_MOVE_SPEED: f32 = 0.5;
-// First-person look speed in radians per second
-const LOOK_SPEED: f32 = 2.0;
-// Movement multiplier while ctrl is held
-const PRECISE_FACTOR: f32 = 0.25;
-// Mouse panning relative to mouse orbit sensitivity
-const PAN_FACTOR: f32 = 0.2;
-// Waiting for input can wake up a millisecond or two late, so the end of each
-// frame's wait is spent spinning instead
+// Waiting for input can wake up late, so the end of each frame is spent spinning
 const SPIN_MARGIN: Duration = Duration::from_millis(2);
 
-// Signals that ask dcat to quit. In raw mode Ctrl+C arrives as a key press
-// instead, but these still come from `kill` or a closed terminal.
+// In raw mode Ctrl+C is a key press, but these still come from `kill`
 #[cfg(unix)]
 const QUIT_SIGNALS: [i32; 3] = [
     signal_hook::consts::SIGINT,
@@ -57,21 +44,18 @@ const QUIT_SIGNALS: [i32; 3] = [
 #[cfg(not(unix))]
 const QUIT_SIGNALS: [i32; 2] = [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM];
 
-// Quit gracefully on the first quit signal, so the terminal is restored, and
-// immediately on a second one in case shutdown hangs
+// The first signal quits cleanly, a second one immediately
 fn register_quit_signals() -> io::Result<Arc<AtomicBool>> {
     let flag = Arc::new(AtomicBool::new(false));
     for signal in QUIT_SIGNALS {
-        // The shutdown check must be registered first, so the first signal
-        // only sets the flag
+        // Registered first, so the first signal only sets the flag
         signal_hook::flag::register_conditional_shutdown(signal, 1, Arc::clone(&flag))?;
         signal_hook::flag::register(signal, Arc::clone(&flag))?;
     }
     Ok(flag)
 }
 
-// Everything that changes the drawn frame. A frame matching the last one drawn
-// is skipped, so a still model costs almost nothing.
+// Everything that changes the drawn frame, to skip frames that match the last
 #[derive(PartialEq)]
 struct SceneState {
     camera: (Vec3, Vec3),
@@ -84,6 +68,7 @@ struct SceneState {
 
 pub struct App {
     args: Args,
+    config: Config,
     output_mode: OutputMode,
     renderer: Renderer,
     terminal: Terminal,
@@ -92,7 +77,6 @@ pub struct App {
     frame_time: Duration,
     resize_pending: bool,
     should_quit: bool,
-    // None until the first frame and after the screen is cleared
     last_drawn: Option<SceneState>,
     quit_signal: Arc<AtomicBool>,
 
@@ -103,13 +87,11 @@ pub struct App {
     held_keys: HeldKeys,
     last_mouse: (u16, u16),
 
-    // Set for animated models
     animation: Option<AnimationData>,
     player: AnimationPlayer,
     bone_matrices: Vec<Mat4>,
 }
 
-// The model loaded and ready to render, with the camera framing it
 struct Scene {
     renderer: Renderer,
     camera: Camera,
@@ -118,7 +100,7 @@ struct Scene {
 }
 
 impl Scene {
-    fn load(args: &Args, width: u32, height: u32) -> Result<Self, Box<dyn Error>> {
+    fn load(args: &Args, config: &Config, width: u32, height: u32) -> Result<Self, Box<dyn Error>> {
         let model_path = args
             .model_path
             .as_deref()
@@ -139,54 +121,60 @@ impl Scene {
         };
 
         let framing = Framing::from_bounds(&model.bounds);
-        let camera_position = start_position(args.camera_distance);
+        let camera_position = start_position(config.camera_distance);
         Ok(Self {
             renderer,
-            camera: Camera::new(camera_position, Vec3::ZERO, width, height),
-            base_model_matrix: framing.model_matrix(model.coordinate_system, args.model_scale),
+            camera: Camera::new(
+                camera_position,
+                Vec3::ZERO,
+                config.field_of_view.to_radians(),
+                width,
+                height,
+            ),
+            base_model_matrix: framing.model_matrix(model.coordinate_system, config.model_scale),
             animation: model.animation.take(),
         })
     }
 }
 
-// What a frame is rendered with
 fn frame_params<'a>(
+    config: &Config,
     camera: &Camera,
     model: Mat4,
-    lighting: bool,
     bones: &'a [Mat4],
 ) -> FrameParams<'a> {
     FrameParams {
         view_projection: camera.projection_matrix() * camera.view_matrix(),
         model,
         camera_position: camera.position,
-        // Light the model from the camera
         light_direction: -camera.forward(),
-        lighting,
+        lighting: config.lighting,
+        background: config.background,
         bones,
     }
 }
 
-// Pixel size to render at: the explicit size if given, otherwise what fills
-// the terminal
-fn render_size(args: &Args, mode: OutputMode) -> io::Result<(u32, u32)> {
+fn render_size(args: &Args, config: &Config, mode: OutputMode) -> io::Result<(u32, u32)> {
     if let (Some(width), Some(height)) = (args.width, args.height) {
         return Ok((width, height));
     }
-    let options = args.terminal_options();
+    let options = config.terminal_options();
     if args.once {
         Ok(termblit::print_size(mode, &options))
     } else {
-        termblit::screen_size(mode, &options, args.status_bar)
+        termblit::screen_size(mode, &options, config.status_bar)
     }
 }
 
-// Size of a saved image unless given
 const DEFAULT_IMAGE_SIZE: (u32, u32) = (1024, 1024);
 
-// One frame as RGBA pixels: the start of the first animation, if any
-fn render_still(args: &Args, width: u32, height: u32) -> Result<Vec<u8>, Box<dyn Error>> {
-    let scene = Scene::load(args, width, height)?;
+fn render_still(
+    args: &Args,
+    config: &Config,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let scene = Scene::load(args, config, width, height)?;
     let mut bones = Vec::new();
     if let Some(data) = &scene.animation {
         let start = data.animations.first().map(|animation| (animation, 0.0));
@@ -194,36 +182,29 @@ fn render_still(args: &Args, width: u32, height: u32) -> Result<Vec<u8>, Box<dyn
     }
     let mut pixels = Vec::new();
     scene.renderer.render_into(
-        &frame_params(
-            &scene.camera,
-            scene.base_model_matrix,
-            !args.no_lighting,
-            &bones,
-        ),
+        &frame_params(config, &scene.camera, scene.base_model_matrix, &bones),
         &mut pixels,
     )?;
     Ok(pixels)
 }
 
-// Print one frame at the cursor without taking over the terminal
-pub fn print_once(args: &Args) -> Result<(), Box<dyn Error>> {
-    let output_mode = args.chosen_output_mode();
-    let (width, height) = render_size(args, output_mode)?;
-    let pixels = render_still(args, width, height)?;
+pub fn print_once(args: &Args, config: &Config) -> Result<(), Box<dyn Error>> {
+    let output_mode = config.chosen_output_mode();
+    let (width, height) = render_size(args, config, output_mode)?;
+    let pixels = render_still(args, config, width, height)?;
     let frame = Frame {
         width,
         height,
         pixels: &pixels,
     };
-    termblit::print_frame(output_mode, &args.terminal_options(), frame)?;
+    termblit::print_frame(output_mode, &config.terminal_options(), frame)?;
     Ok(())
 }
 
-// Save one frame as an image, in the format the file extension names. The
-// background is opaque, so it's saved without alpha, which every format takes.
-pub fn save_image(args: &Args, path: &Path) -> Result<(), Box<dyn Error>> {
+// Saved without alpha, which not every format takes
+pub fn save_image(args: &Args, config: &Config, path: &Path) -> Result<(), Box<dyn Error>> {
     let (width, height) = args.width.zip(args.height).unwrap_or(DEFAULT_IMAGE_SIZE);
-    let pixels = render_still(args, width, height)?;
+    let pixels = render_still(args, config, width, height)?;
     let image =
         RgbaImage::from_raw(width, height, pixels).ok_or("rendered frame has the wrong size")?;
     DynamicImage::ImageRgba8(image)
@@ -234,23 +215,20 @@ pub fn save_image(args: &Args, path: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 impl App {
-    pub fn new(args: Args) -> Result<Self, Box<dyn Error>> {
-        let output_mode = args.chosen_output_mode();
-        let (width, height) = render_size(&args, output_mode)?;
+    pub fn new(args: Args, config: Config) -> Result<Self, Box<dyn Error>> {
+        let output_mode = config.chosen_output_mode();
+        let (width, height) = render_size(&args, &config, output_mode)?;
 
-        // Load everything before taking over the terminal so errors and
-        // warnings print normally
+        // Load before taking over the terminal, so errors print normally
         let Scene {
             renderer,
             camera,
             base_model_matrix,
             animation,
-        } = Scene::load(&args, width, height)?;
+        } = Scene::load(&args, &config, width, height)?;
 
-        // Opened first so a warning prints on the normal screen. It's only
-        // used if the terminal turns out not to report key releases.
-        let keyboard = args
-            .raw_keyboard
+        // Opened before the terminal, so a warning prints normally
+        let keyboard = (config.keyboard_controls && config.raw_keyboard)
             .then(InputHandler::new)
             .and_then(|keyboard| {
                 keyboard
@@ -259,16 +237,23 @@ impl App {
             });
 
         let quit_signal = register_quit_signals()?;
-        let mut terminal = Terminal::new(output_mode, &args.terminal_options())?;
+        let mut terminal = Terminal::new(output_mode, &config.terminal_options())?;
         let keyboard = keyboard.filter(|_| !terminal.reports_key_releases());
         if keyboard.is_some() {
             terminal.report_focus()?;
         }
-        let held_keys = HeldKeys::new(terminal.reports_key_releases(), keyboard);
+        let held_keys = HeldKeys::new(
+            &config.keys,
+            config.controls.key_hold,
+            terminal.reports_key_releases(),
+            keyboard,
+        );
 
         Ok(Self {
-            frame_time: Duration::from_secs_f64(1.0 / f64::from(args.fps)),
+            frame_time: Duration::from_secs_f64(1.0 / f64::from(config.fps)),
+            move_speed: config.controls.move_speed,
             args,
+            config,
             output_mode,
             renderer,
             terminal,
@@ -281,7 +266,6 @@ impl App {
             camera,
             base_model_matrix,
             spin_angle: 0.0,
-            move_speed: INITIAL_MOVE_SPEED,
             held_keys,
             last_mouse: (0, 0),
             animation,
@@ -295,7 +279,7 @@ impl App {
     }
 
     pub fn run(&mut self) -> Result<(), Box<dyn Error>> {
-        // As if a frame had just been drawn, so the first one reports a normal frame time
+        // So the first frame reports a normal frame time
         let mut last_frame = Instant::now() - self.frame_time;
         let mut next_frame = Instant::now();
 
@@ -311,10 +295,10 @@ impl App {
                     self.resize()?;
                 }
 
-                if self.args.keyboard_controls {
+                if self.config.keyboard_controls {
                     self.apply_held_keys(delta_time, frame_start);
                 } else {
-                    self.spin_angle += self.args.spin * delta_time;
+                    self.spin_angle += self.config.spin * delta_time;
                 }
             }
             if let Some(data) = &self.animation
@@ -346,9 +330,7 @@ impl App {
             profile::plot!("FPS", fps(delta_time));
             profile::plot!("Framebuffer pixels", self.width * self.height);
 
-            // Keep to a fixed schedule so small overshoots don't add up. After
-            // a frame that ran long, start a new schedule instead of rushing
-            // to catch up.
+            // Keep to a fixed schedule, starting over after a frame that ran long
             next_frame += self.frame_time;
             let now = Instant::now();
             if next_frame < now {
@@ -363,27 +345,24 @@ impl App {
         Ok(())
     }
 
-    // Render the scene and hand the frame to the terminal
     fn draw(&mut self, delta_time: f32) -> Result<(), Box<dyn Error>> {
         let mut pixels = self.terminal.take_buffer();
         {
             profiling::scope!("Render");
             self.renderer.render_into(
                 &frame_params(
+                    &self.config,
                     &self.camera,
                     Mat4::from_rotation_y(self.spin_angle) * self.base_model_matrix,
-                    !self.args.no_lighting,
                     &self.bone_matrices,
                 ),
                 &mut pixels,
             )?;
         }
 
-        // Encoding and writing happen on the terminal's writer thread
-        // while the next frame renders
-        let status = self.args.status_bar.then(|| self.status_line(delta_time));
+        let status = self.config.status_bar.then(|| self.status_line(delta_time));
         {
-            // Waits here while the writer is still busy with the previous frame
+            // Waits for the previous frame to be written
             profiling::scope!("Queue frame");
             self.terminal
                 .draw(pixels, self.width, self.height, status)?;
@@ -391,7 +370,6 @@ impl App {
         Ok(())
     }
 
-    // Process input until the next frame is due
     fn handle_events_until(&mut self, deadline: Instant) -> Result<(), Box<dyn Error>> {
         while !self.quit_requested() {
             let timeout = deadline
@@ -413,60 +391,74 @@ impl App {
         Ok(())
     }
 
-    fn handle_key(&mut self, key: KeyEvent) {
+    fn handle_key(&mut self, event: KeyEvent) {
         // Keys only arrive while the terminal has focus
         self.held_keys.set_focused(true);
 
-        if self.args.keyboard_controls
-            && let Some(held) = HeldKey::from_code(key.code)
+        let key = Key::from_code(event.code);
+        match event.kind {
+            KeyEventKind::Press | KeyEventKind::Repeat => {
+                self.held_keys.press(key, Instant::now());
+            }
+            KeyEventKind::Release => self.held_keys.release(key),
+        }
+
+        if event.kind == KeyEventKind::Release {
+            return;
+        }
+
+        // Always works, whatever the config says
+        if key == Key::from_code(KeyCode::Char('c'))
+            && event.modifiers.contains(KeyModifiers::CONTROL)
         {
-            match key.kind {
-                KeyEventKind::Press | KeyEventKind::Repeat => {
-                    self.held_keys.press(held, Instant::now());
-                }
-                KeyEventKind::Release => self.held_keys.release(held),
-            }
-        }
-
-        // Autorepeat counts as more presses for the discrete actions below
-        if key.kind == KeyEventKind::Release {
-            return;
-        }
-
-        let KeyCode::Char(c) = key.code else {
-            return;
-        };
-        match c.to_ascii_lowercase() {
-            'q' => self.should_quit = true,
-            'c' if key.modifiers.contains(KeyModifiers::CONTROL) => self.should_quit = true,
-            'm' => self.renderer.toggle_wireframe(),
-            'p' => self.player.toggle_playing(),
-            '1' | '2' => {
-                let count = self
-                    .animation
-                    .as_ref()
-                    .map_or(0, |data| data.animations.len());
-                self.player.step(c == '2', count);
-            }
-            _ if self.args.keyboard_controls => {}
-            'a' => self.camera.orbit(ROTATION_AMOUNT, 0.0),
-            'd' => self.camera.orbit(-ROTATION_AMOUNT, 0.0),
-            'w' => self.camera.orbit(0.0, -ROTATION_AMOUNT),
-            's' => self.camera.orbit(0.0, ROTATION_AMOUNT),
-            'e' => self.camera.zoom(ZOOM_AMOUNT),
-            'r' => self.camera.zoom(-ZOOM_AMOUNT),
-            _ => {}
+            self.should_quit = true;
+        } else if let Some(action) = self.config.keys.general.action(key) {
+            self.general_action(action);
+        } else if !self.config.keyboard_controls
+            && let Some(action) = self.config.keys.orbit.action(key)
+        {
+            self.orbit_action(action);
         }
     }
 
-    // Mouse events only arrive when --mouse-orbit enabled capture
+    fn general_action(&mut self, action: GeneralAction) {
+        let mut step_animation = |forward| {
+            let count = self
+                .animation
+                .as_ref()
+                .map_or(0, |data| data.animations.len());
+            self.player.step(forward, count);
+        };
+        match action {
+            GeneralAction::Quit => self.should_quit = true,
+            GeneralAction::ToggleWireframe => self.renderer.toggle_wireframe(),
+            GeneralAction::ToggleAnimation => self.player.toggle_playing(),
+            GeneralAction::PreviousAnimation => step_animation(false),
+            GeneralAction::NextAnimation => step_animation(true),
+        }
+    }
+
+    fn orbit_action(&mut self, action: OrbitAction) {
+        let step = self.config.controls.orbit_step.to_radians();
+        let zoom_step = self.config.controls.zoom_step;
+        match action {
+            OrbitAction::Up => self.camera.orbit(0.0, -step),
+            OrbitAction::Down => self.camera.orbit(0.0, step),
+            OrbitAction::Left => self.camera.orbit(step, 0.0),
+            OrbitAction::Right => self.camera.orbit(-step, 0.0),
+            OrbitAction::ZoomIn => self.camera.zoom(zoom_step),
+            OrbitAction::ZoomOut => self.camera.zoom(-zoom_step),
+        }
+    }
+
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         let position = (mouse.column, mouse.row);
         let delta = (
             f32::from(position.0) - f32::from(self.last_mouse.0),
             f32::from(position.1) - f32::from(self.last_mouse.1),
         );
-        let sensitivity = self.args.mouse_sensitivity;
+        let sensitivity = self.config.mouse_sensitivity;
+        let zoom_step = self.config.controls.zoom_step;
 
         match mouse.kind {
             MouseEventKind::Down(_) => self.last_mouse = position,
@@ -477,16 +469,15 @@ impl App {
             }
             MouseEventKind::Drag(MouseButton::Right | MouseButton::Middle) => {
                 self.last_mouse = position;
-                let pan_speed = sensitivity * PAN_FACTOR;
+                let pan_speed = sensitivity * self.config.controls.pan_speed;
                 self.camera.pan(delta.0 * pan_speed, delta.1 * pan_speed);
             }
-            MouseEventKind::ScrollUp => self.camera.zoom(ZOOM_AMOUNT),
-            MouseEventKind::ScrollDown => self.camera.zoom(-ZOOM_AMOUNT),
+            MouseEventKind::ScrollUp => self.camera.zoom(zoom_step),
+            MouseEventKind::ScrollDown => self.camera.zoom(-zoom_step),
             _ => {}
         }
     }
 
-    // First-person movement from the keys currently held
     fn apply_held_keys(&mut self, delta_time: f32, now: Instant) {
         self.held_keys.update();
         let held = |key| self.held_keys.is_held(key, now);
@@ -500,7 +491,7 @@ impl App {
 
         let mut step = self.move_speed * delta_time;
         if held(HeldKey::Precise) {
-            step *= PRECISE_FACTOR;
+            step *= self.config.controls.precise_factor;
         }
         let axis = |positive, negative| match (held(positive), held(negative)) {
             (true, false) => 1.0,
@@ -518,14 +509,14 @@ impl App {
         self.camera.move_right(right * step);
         self.camera.move_up(up * step);
 
-        let look_step = LOOK_SPEED * delta_time;
+        let look_step = self.config.controls.look_speed.to_radians() * delta_time;
         self.camera
             .rotate(look_yaw * look_step, look_pitch * look_step);
     }
 
     fn resize(&mut self) -> Result<(), Box<dyn Error>> {
         self.resize_pending = false;
-        let (width, height) = render_size(&self.args, self.output_mode)?;
+        let (width, height) = render_size(&self.args, &self.config, self.output_mode)?;
         if (width, height) != (self.width, self.height) {
             self.width = width;
             self.height = height;
