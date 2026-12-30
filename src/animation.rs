@@ -31,16 +31,20 @@ pub struct Skeleton {
     nodes: Vec<SkeletonNode>,
     node_by_name: HashMap<String, usize>,
     bones: Vec<Bone>,
-    bone_by_name: HashMap<String, usize>,
+    // The bones each node moves. There can be several, as skins can share a
+    // node but bind it at different offsets.
+    bones_by_node: HashMap<Option<usize>, Vec<usize>>,
 }
 
 impl Skeleton {
-    pub fn from_scene(root: Node) -> Self {
+    // The skeleton of a scene, and the scene's nodes in the skeleton's order
+    pub fn from_scene(root: Node) -> (Self, Vec<Node>) {
+        let mut nodes = Vec::new();
         let mut skeleton = Self {
             nodes: Vec::new(),
             node_by_name: HashMap::new(),
             bones: Vec::new(),
-            bone_by_name: HashMap::new(),
+            bones_by_node: HashMap::new(),
         };
         let mut stack = vec![(root, None)];
         while let Some((node, parent)) = stack.pop() {
@@ -59,21 +63,36 @@ impl Skeleton {
 
             let children: Vec<Node> = node.children().collect();
             stack.extend(children.into_iter().rev().map(|child| (child, Some(index))));
+            nodes.push(node);
         }
-        skeleton
+        (skeleton, nodes)
     }
 
-    // The bone with this name, added with the given offset if it's new
+    // The bone moved by the node with this name, for vertices bound to it at
+    // the given offset
     pub fn bone_index(&mut self, name: &str, offset: Mat4) -> usize {
-        if let Some(&index) = self.bone_by_name.get(name) {
+        self.add_bone(self.node_index(name), offset)
+    }
+
+    // The bone that carries a rigid mesh along with the node that places it
+    pub fn node_bone_index(&mut self, node: usize) -> usize {
+        self.add_bone(Some(node), Mat4::IDENTITY)
+    }
+
+    // The bone with this binding, added if it's new
+    fn add_bone(&mut self, node: Option<usize>, offset: Mat4) -> usize {
+        // Without a node to move it, a bone's offset is never used
+        let offset = node.map_or(Mat4::IDENTITY, |_| offset);
+        let siblings = self.bones_by_node.entry(node).or_default();
+        if let Some(&index) = siblings
+            .iter()
+            .find(|&&index| same_offset(self.bones[index].offset, offset))
+        {
             return index;
         }
         let index = self.bones.len();
-        self.bones.push(Bone {
-            node: self.node_by_name.get(name).copied(),
-            offset,
-        });
-        self.bone_by_name.insert(name.to_owned(), index);
+        self.bones.push(Bone { node, offset });
+        siblings.push(index);
         index
     }
 
@@ -106,6 +125,19 @@ impl Skeleton {
                 .map_or(Mat4::IDENTITY, |node| globals[node] * bone.offset)
         }));
     }
+}
+
+// Whether two bone offsets are the same up to rounding. The meshes of one
+// character often differ by that much, and would run out of bones if each
+// brought its own.
+fn same_offset(a: Mat4, b: Mat4) -> bool {
+    let close = |a: &[f32], b: &[f32]| {
+        let size = a.iter().chain(b).fold(0.0f32, |max, x| max.max(x.abs()));
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() <= size * 1e-5)
+    };
+    let (a, b) = (a.to_cols_array(), b.to_cols_array());
+    // Rotation and scale, then position, which can be far larger
+    close(&a[..12], &b[..12]) && close(&a[12..15], &b[12..15])
 }
 
 struct Key<T> {
@@ -348,7 +380,7 @@ mod tests {
                 .map(|(name, index)| (name.to_owned(), index))
                 .into(),
             bones: Vec::new(),
-            bone_by_name: HashMap::new(),
+            bones_by_node: HashMap::new(),
         };
         // Offsets undo each bone's bind position
         skeleton.bone_index("arm", Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)));
@@ -417,6 +449,32 @@ mod tests {
         assert_eq!(bones[ghost], Mat4::IDENTITY);
         // Asking again returns the same bone
         assert_eq!(skeleton.bone_index("ghost", Mat4::IDENTITY), ghost);
+    }
+
+    #[test]
+    fn bones_differ_by_node_and_offset() {
+        let mut skeleton = two_bone_skeleton();
+        let count = skeleton.bone_count();
+        // The same binding is the same bone, even if it's rounded differently
+        for y in [-1.0, -1.000001] {
+            let bound = Mat4::from_translation(Vec3::new(0.0, y, 0.0));
+            assert_eq!(skeleton.bone_index("arm", bound), 0);
+        }
+        assert_eq!(skeleton.bone_count(), count);
+
+        // Another skin can bind the node elsewhere, and a rigid mesh can hang
+        // off it, without either taking the first skin's offset
+        let elsewhere = skeleton.bone_index("arm", Mat4::from_translation(Vec3::X));
+        let rigid = skeleton.node_bone_index(1);
+        assert_eq!(skeleton.node_bone_index(1), rigid);
+        assert_eq!(skeleton.bone_count(), count + 2);
+
+        let mut bones = Vec::new();
+        skeleton.pose(None, &mut bones);
+        let origin = |bone: usize| bones[bone].transform_point3(Vec3::ZERO);
+        assert_eq!(origin(0), Vec3::ZERO);
+        assert_eq!(origin(elsewhere), Vec3::new(1.0, 1.0, 0.0));
+        assert_eq!(origin(rigid), Vec3::new(0.0, 1.0, 0.0));
     }
 
     #[test]

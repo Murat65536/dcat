@@ -375,14 +375,13 @@ fn animated_geometry(
     let Some(root) = scene.root_node() else {
         return Ok(None);
     };
-    let mut skeleton = Skeleton::from_scene(root.clone());
+    let (mut skeleton, nodes) = Skeleton::from_scene(root);
     let mut vertices = Vec::<Vertex>::new();
     let mut indices = Vec::<u32>::new();
     let mut batches = Vec::<MeshBatch>::new();
     let mut has_uvs = false;
 
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    for (node_index, node) in nodes.iter().enumerate() {
         for scene_index in node.mesh_indices_iter() {
             let Some(mesh) = scene.mesh(scene_index) else {
                 continue;
@@ -403,7 +402,7 @@ fn animated_geometry(
                 }
             }
             if mesh_vertices.iter().any(|v| v.bone_weights == [0.0; 4]) {
-                let node_bone = skeleton.bone_index(&node.name(), Mat4::IDENTITY);
+                let node_bone = skeleton.node_bone_index(node_index);
                 for vertex in &mut mesh_vertices {
                     if vertex.bone_weights == [0.0; 4] {
                         vertex.add_bone(node_bone, 1.0);
@@ -429,7 +428,6 @@ fn animated_geometry(
                 material: mesh.material_index().min(material_count - 1),
             });
         }
-        stack.extend(node.children());
     }
 
     if skeleton.bone_count() > MAX_BONES {
@@ -1188,6 +1186,41 @@ mod tests {
         assert!(max.abs_diff_eq(Vec3::new(2.2, 2.0, 0.0), 1e-4), "{max}");
     }
 
+    // Two parts, each 0.8 wide and centered at x = -1 and x = 1, that rise by
+    // one over the animation
+    fn assert_two_parts_apart(name: &str) {
+        use glam::Vec3;
+        let path = Path::new("tests/fixtures/gltf").join(name);
+        let model = ModelData::load(&path, TextureOverrides::default()).unwrap();
+        assert_valid_geometry(&model);
+        let min = Vec3::from(model.bounds.min);
+        let max = Vec3::from(model.bounds.max);
+        assert!(min.abs_diff_eq(Vec3::new(-1.4, -0.4, 0.0), 1e-4), "{min}");
+        assert!(max.abs_diff_eq(Vec3::new(1.4, 0.4, 0.0), 1e-4), "{max}");
+
+        let data = model.animation.as_ref().expect("model should be animated");
+        let animation = &data.animations[0];
+        let (mut rest, mut end) = (Vec::new(), Vec::new());
+        data.skeleton.pose(None, &mut rest);
+        data.skeleton
+            .pose(Some((animation, animation.duration())), &mut end);
+        for vertex in &model.vertices {
+            let moved = vertex.skinned_position(&end) - vertex.skinned_position(&rest);
+            assert!(moved.abs_diff_eq(Vec3::Y, 1e-4), "{moved}");
+        }
+    }
+
+    // Two skins bind the same joint with different inverse bind matrices
+    #[test]
+    fn skins_sharing_a_joint_keep_their_own_binding() {
+        assert_two_parts_apart("shared_joint.gltf");
+    }
+
+    #[test]
+    fn nodes_with_the_same_name_stay_apart() {
+        assert_two_parts_apart("duplicate_names.gltf");
+    }
+
     // A real-world rigged FBX (Quaternius, CC0)
     #[test]
     fn rigged_fbx_character_animates() {
@@ -1204,6 +1237,9 @@ mod tests {
         for expected in ["Idle", "Walk", "Run"] {
             assert!(names.contains(&expected), "no {expected} in {names:?}");
         }
+        // Its meshes share one set of bones, with offsets that differ by rounding
+        let bone_count = data.skeleton.bone_count();
+        assert!(bone_count < 40, "{bone_count} bones");
         for vertex in &model.vertices {
             let total: f32 = vertex.bone_weights.iter().sum();
             assert!((total - 1.0).abs() < 1e-4, "{:?}", vertex.bone_weights);

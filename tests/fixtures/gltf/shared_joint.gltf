@@ -1,0 +1,213 @@
+{
+ "nodes": [
+  {
+   "name": "root",
+   "children": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "name": "joint"
+  },
+  {
+   "name": "a",
+   "mesh": 0,
+   "skin": 0
+  },
+  {
+   "name": "b",
+   "mesh": 1,
+   "skin": 1
+  }
+ ],
+ "meshes": [
+  {
+   "name": "ma",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0,
+      "JOINTS_0": 2,
+      "WEIGHTS_0": 3
+     },
+     "indices": 1
+    }
+   ]
+  },
+  {
+   "name": "mb",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0,
+      "JOINTS_0": 2,
+      "WEIGHTS_0": 3
+     },
+     "indices": 1
+    }
+   ]
+  }
+ ],
+ "skins": [
+  {
+   "joints": [
+    1
+   ],
+   "inverseBindMatrices": 4
+  },
+  {
+   "joints": [
+    1
+   ],
+   "inverseBindMatrices": 5
+  }
+ ],
+ "asset": {
+  "version": "2.0",
+  "generator": "dcat test fixture"
+ },
+ "scene": 0,
+ "scenes": [
+  {
+   "nodes": [
+    0
+   ]
+  }
+ ],
+ "bufferViews": [
+  {
+   "buffer": 0,
+   "byteOffset": 0,
+   "byteLength": 48
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 48,
+   "byteLength": 12
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 60,
+   "byteLength": 32
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 92,
+   "byteLength": 64
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 156,
+   "byteLength": 64
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 220,
+   "byteLength": 64
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 284,
+   "byteLength": 8
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 292,
+   "byteLength": 24
+  }
+ ],
+ "accessors": [
+  {
+   "bufferView": 0,
+   "componentType": 5126,
+   "count": 4,
+   "type": "VEC3",
+   "min": [
+    -0.4,
+    -0.4,
+    0
+   ],
+   "max": [
+    0.4,
+    0.4,
+    0
+   ]
+  },
+  {
+   "bufferView": 1,
+   "componentType": 5123,
+   "count": 6,
+   "type": "SCALAR"
+  },
+  {
+   "bufferView": 2,
+   "componentType": 5123,
+   "count": 4,
+   "type": "VEC4"
+  },
+  {
+   "bufferView": 3,
+   "componentType": 5126,
+   "count": 4,
+   "type": "VEC4"
+  },
+  {
+   "bufferView": 4,
+   "componentType": 5126,
+   "count": 1,
+   "type": "MAT4"
+  },
+  {
+   "bufferView": 5,
+   "componentType": 5126,
+   "count": 1,
+   "type": "MAT4"
+  },
+  {
+   "bufferView": 6,
+   "componentType": 5126,
+   "count": 2,
+   "type": "SCALAR",
+   "min": [
+    0
+   ],
+   "max": [
+    1
+   ]
+  },
+  {
+   "bufferView": 7,
+   "componentType": 5126,
+   "count": 2,
+   "type": "VEC3"
+  }
+ ],
+ "buffers": [
+  {
+   "byteLength": 316,
+   "uri": "data:application/octet-stream;base64,zczMvs3MzL4AAAAAzczMPs3MzL4AAAAAzczMPs3MzD4AAAAAzczMvs3MzD4AAAAAAAABAAIAAAACAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAACAvwAAAAAAAAAAAACAPwAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAA=="
+  }
+ ],
+ "animations": [
+  {
+   "name": "x",
+   "channels": [
+    {
+     "sampler": 0,
+     "target": {
+      "node": 1,
+      "path": "translation"
+     }
+    }
+   ],
+   "samplers": [
+    {
+     "input": 6,
+     "output": 7
+    }
+   ]
+  }
+ ]
+}
