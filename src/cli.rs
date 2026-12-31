@@ -201,6 +201,7 @@ fn positive_f32(value: &str) -> Result<f32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use clap::{CommandFactory, error::ErrorKind};
 
     fn parse(args: &[&str]) -> Result<Args, clap::Error> {
@@ -231,6 +232,31 @@ mod tests {
         assert_eq!(args.kitty_shared_memory, None);
         assert_eq!(args.kitty_image_id, None);
         assert_eq!(args.output_mode(), None);
+    }
+
+    #[test]
+    fn help_shows_the_defaults() {
+        let command = Args::command();
+        let shown: Vec<(&str, String)> = command
+            .get_arguments()
+            .filter_map(|argument| {
+                let help = argument.get_help()?.to_string();
+                let (_, default) = help.split_once("[default: ")?;
+                Some((argument.get_id().as_str(), default.replace(']', "")))
+            })
+            .collect();
+
+        let config = Config::default();
+        assert_eq!(
+            shown,
+            [
+                ("model_scale", config.model_scale.to_string()),
+                ("spin", config.spin.to_string()),
+                ("fps", config.fps.to_string()),
+                ("mouse_sensitivity", config.mouse_sensitivity.to_string()),
+                ("kitty_image_id", "1, or none for --once".into()),
+            ]
+        );
     }
 
     #[test]

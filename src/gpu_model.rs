@@ -13,7 +13,8 @@ use wgpu::{
 
 use crate::{
     gpu_memory::{allocate, upload_model_buffer},
-    model::{AlphaMode, Material, ModelData, ModelTexture},
+    material::{AlphaMode, Material, ModelTexture},
+    model::ModelData,
     texture::TextureImage,
 };
 

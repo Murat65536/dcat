@@ -1,7 +1,6 @@
 use std::{
     error::Error,
     io::{self, IsTerminal},
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -14,21 +13,20 @@ use crossterm::event::{
     MouseEventKind,
 };
 use glam::{Mat4, Vec2, Vec3};
-use image::{DynamicImage, RgbaImage};
 use input_query::{InputHandler, MouseCapture};
-use pollster::block_on;
-use termblit::{Frame, OutputMode, Terminal};
+use termblit::{OutputMode, Terminal};
 
 use crate::{
     animation::AnimationPlayer,
-    camera::{Camera, Framing, start_position},
+    camera::Camera,
     cli::Args,
     config::Config,
     input::{HeldKey, HeldKeys},
     keys::{GeneralAction, Key, OrbitAction},
-    model::{AnimationData, ModelData, TextureOverrides},
+    model::AnimationData,
     profile,
-    renderer::{FrameParams, Renderer},
+    renderer::Renderer,
+    scene::{Scene, frame_params, render_size},
 };
 
 // Waiting for input can wake up late, so the end of each frame is spent spinning
@@ -100,128 +98,6 @@ pub struct App {
     animation: Option<AnimationData>,
     player: AnimationPlayer,
     bone_matrices: Vec<Mat4>,
-}
-
-struct Scene {
-    renderer: Renderer,
-    camera: Camera,
-    base_model_matrix: Mat4,
-    animation: Option<AnimationData>,
-}
-
-impl Scene {
-    fn load(args: &Args, config: &Config, width: u32, height: u32) -> Result<Self, Box<dyn Error>> {
-        let model_path = args
-            .model_path
-            .as_deref()
-            .ok_or("No model file specified")?;
-        let mut model = {
-            profiling::scope!("Load model");
-            ModelData::load(
-                model_path,
-                TextureOverrides {
-                    diffuse: args.texture.as_deref(),
-                    normal: args.normal_map.as_deref(),
-                },
-            )?
-        };
-        let renderer = {
-            profiling::scope!("Create renderer");
-            block_on(Renderer::new(&model, width, height))?
-        };
-
-        let framing = Framing::from_bounds(&model.bounds);
-        let camera_position = start_position(config.camera_distance);
-        Ok(Self {
-            renderer,
-            camera: Camera::new(
-                camera_position,
-                Vec3::ZERO,
-                config.field_of_view.to_radians(),
-                width,
-                height,
-            ),
-            base_model_matrix: framing.model_matrix(model.coordinate_system, config.model_scale),
-            animation: model.animation.take(),
-        })
-    }
-}
-
-fn frame_params<'a>(
-    config: &Config,
-    camera: &Camera,
-    model: Mat4,
-    bones: &'a [Mat4],
-) -> FrameParams<'a> {
-    FrameParams {
-        view_projection: camera.projection_matrix() * camera.view_matrix(),
-        model,
-        camera_position: camera.position,
-        light_direction: -camera.forward(),
-        lighting: config.lighting,
-        background: config.background,
-        bones,
-    }
-}
-
-fn render_size(args: &Args, config: &Config, mode: OutputMode) -> io::Result<(u32, u32)> {
-    if let (Some(width), Some(height)) = (args.width, args.height) {
-        return Ok((width, height));
-    }
-    let options = config.terminal_options();
-    if args.once {
-        Ok(termblit::print_size(mode, &options))
-    } else {
-        termblit::screen_size(mode, &options, config.status_bar)
-    }
-}
-
-const DEFAULT_IMAGE_SIZE: (u32, u32) = (1024, 1024);
-
-fn render_still(
-    args: &Args,
-    config: &Config,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    let scene = Scene::load(args, config, width, height)?;
-    let mut bones = Vec::new();
-    if let Some(data) = &scene.animation {
-        let start = data.animations.first().map(|animation| (animation, 0.0));
-        data.skeleton.pose(start, &mut bones);
-    }
-    let mut pixels = Vec::new();
-    scene.renderer.render_into(
-        &frame_params(config, &scene.camera, scene.base_model_matrix, &bones),
-        &mut pixels,
-    )?;
-    Ok(pixels)
-}
-
-pub fn print_once(args: &Args, config: &Config) -> Result<(), Box<dyn Error>> {
-    let output_mode = config.chosen_output_mode();
-    let (width, height) = render_size(args, config, output_mode)?;
-    let pixels = render_still(args, config, width, height)?;
-    let frame = Frame {
-        width,
-        height,
-        pixels: &pixels,
-    };
-    termblit::print_frame(output_mode, &config.terminal_options(), frame)?;
-    Ok(())
-}
-
-// Saved without alpha, which not every format takes
-pub fn save_image(args: &Args, config: &Config, path: &Path) -> Result<(), Box<dyn Error>> {
-    let (width, height) = args.width.zip(args.height).unwrap_or(DEFAULT_IMAGE_SIZE);
-    let pixels = render_still(args, config, width, height)?;
-    let image =
-        RgbaImage::from_raw(width, height, pixels).ok_or("rendered frame has the wrong size")?;
-    DynamicImage::ImageRgba8(image)
-        .to_rgb8()
-        .save(path)
-        .map_err(|error| format!("can't save {}: {error}", path.display()))?;
-    Ok(())
 }
 
 impl App {

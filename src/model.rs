@@ -1,25 +1,16 @@
-use std::{
-    collections::HashMap,
-    error::Error,
-    ops::Range,
-    path::{Path, PathBuf},
-};
+use std::{error::Error, ops::Range, path::Path};
 
 use asset_importer::{
-    AABB, Importer, Scene,
-    material::{Material as SceneMaterial, TextureType},
-    mesh::Mesh,
-    node::Node,
-    postprocess::PostProcessSteps,
-    texture::TextureDataRef,
+    AABB, Importer, Scene, mesh::Mesh, node::Node, postprocess::PostProcessSteps,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
-use typed_path::{Utf8Component, Utf8WindowsPath};
 
 use crate::{
     animation::{Animation, MAX_BONES, Skeleton},
-    texture::TextureImage,
+    material::{
+        Material, ModelTexture, TextureOverrides, VertexColors, diffuse_uv_channel, load_materials,
+    },
 };
 
 #[repr(C)]
@@ -75,60 +66,6 @@ pub struct MeshBatch {
     pub material: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AlphaMode {
-    Opaque,
-    Mask,
-    Blend,
-}
-
-// How to read a file's vertex colors
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VertexColors {
-    Ignored,
-    Srgb,
-    Linear,
-}
-
-pub struct Material {
-    pub base_color: [f32; 4],
-    pub alpha_mode: AlphaMode,
-    pub alpha_cutoff: f32,
-    pub specular_strength: f32,
-    pub shininess: f32,
-    pub vertex_colors: VertexColors,
-    // Indices into ModelData::textures
-    pub diffuse: usize,
-    pub normal: usize,
-}
-
-impl Default for Material {
-    fn default() -> Self {
-        Self {
-            base_color: [1.0; 4],
-            alpha_mode: AlphaMode::Opaque,
-            alpha_cutoff: 0.5,
-            specular_strength: 0.0,
-            shininess: 32.0,
-            vertex_colors: VertexColors::Srgb,
-            diffuse: 0,
-            normal: 0,
-        }
-    }
-}
-
-pub struct ModelTexture {
-    pub image: TextureImage,
-    // Color data is stored in sRGB; normal maps are linear
-    pub srgb: bool,
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct TextureOverrides<'a> {
-    pub diffuse: Option<&'a Path>,
-    pub normal: Option<&'a Path>,
-}
-
 pub struct AnimationData {
     pub skeleton: Skeleton,
     pub animations: Vec<Animation>,
@@ -152,13 +89,10 @@ pub struct ModelData {
 }
 
 struct Geometry {
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
+    meshes: Meshes,
     instances: Vec<Instance>,
     instance_centers: Vec<Vec3>,
-    batches: Vec<MeshBatch>,
     bounds: AABB,
-    has_uvs: bool,
     animation: Option<AnimationData>,
 }
 
@@ -179,8 +113,7 @@ impl ModelData {
         })?;
 
         let model_dir = path.parent().unwrap_or(Path::new(""));
-        let mut textures = TextureLoader::new(&scene);
-        let materials = load_materials(&scene, model_dir, overrides, &mut textures);
+        let (materials, textures) = load_materials(&scene, model_dir, overrides);
         let uv_channel = diffuse_uv_channel(&scene);
 
         let geometry = if scene.num_animations() > 0 {
@@ -191,7 +124,7 @@ impl ModelData {
         } else {
             static_geometry(&scene, uv_channel, &materials)?
         };
-        if geometry.vertices.is_empty() {
+        if geometry.meshes.vertices.is_empty() {
             return Err(format!("No triangle meshes found in {}", path.display()).into());
         }
 
@@ -203,67 +136,136 @@ impl ModelData {
         });
 
         Ok(Self {
-            vertices: geometry.vertices,
-            indices: geometry.indices,
+            vertices: geometry.meshes.vertices,
+            indices: geometry.meshes.indices,
             instances: geometry.instances,
             instance_centers: geometry.instance_centers,
-            batches: geometry.batches,
+            batches: geometry.meshes.batches,
             materials,
-            textures: textures.finish(),
+            textures,
             bounds: geometry.bounds,
             coordinate_system,
-            has_uvs: geometry.has_uvs,
+            has_uvs: geometry.meshes.has_uvs,
             animation: geometry.animation,
         })
     }
 }
 
-// None for points and lines
-fn mesh_vertices(
-    mesh: &Mesh,
-    uv_channel: usize,
-    vertex_colors: VertexColors,
-) -> Option<(Vec<Vertex>, Vec<u32>, bool)> {
-    if !mesh.has_vertices() || !mesh.has_triangles() {
-        return None;
-    }
-    let indices: Vec<u32> = mesh.triangle_indices_iter().collect();
-    if indices.is_empty() {
-        return None;
+struct MeshData {
+    vertices: Vec<Vertex>,
+    indices: Vec<u32>,
+    material: usize,
+    has_uvs: bool,
+}
+
+impl MeshData {
+    // None for points and lines
+    fn read(mesh: &Mesh, uv_channel: usize, materials: &[Material]) -> Option<Self> {
+        if !mesh.has_vertices() || !mesh.has_triangles() {
+            return None;
+        }
+        let indices: Vec<u32> = mesh.triangle_indices_iter().collect();
+        if indices.is_empty() {
+            return None;
+        }
+
+        let material = mesh.material_index().min(materials.len() - 1);
+        let vertex_colors = materials[material].vertex_colors;
+        let normals = mesh.normals_raw_opt();
+        let tangents = mesh.tangents_raw_opt().zip(mesh.bitangents_raw_opt());
+        let uvs = mesh.texture_coords_raw_opt(uv_channel);
+        // Assimp fills in missing colors with black
+        let colors = mesh
+            .vertex_colors_raw_opt(0)
+            .filter(|_| vertex_colors != VertexColors::Ignored)
+            .filter(|colors| colors.iter().any(|c| c.r > 0.0 || c.g > 0.0 || c.b > 0.0));
+        let vertices = mesh
+            .vertices_raw()
+            .iter()
+            .enumerate()
+            .map(|(i, position)| {
+                let (tangent, bitangent) = tangents
+                    .map_or(([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), |(t, b)| {
+                        ([t[i].x, t[i].y, t[i].z], [b[i].x, b[i].y, b[i].z])
+                    });
+                Vertex {
+                    position: [position.x, position.y, position.z],
+                    uv: uvs.map_or([0.0, 0.0], |uv| [uv[i].x, uv[i].y]),
+                    normal: normals.map_or([0.0, 1.0, 0.0], |n| [n[i].x, n[i].y, n[i].z]),
+                    tangent,
+                    bitangent,
+                    bone_ids: [0; 4],
+                    bone_weights: [0.0; 4],
+                    color: colors.map_or([255; 4], |c| {
+                        pack_color([c[i].r, c[i].g, c[i].b, c[i].a], vertex_colors)
+                    }),
+                }
+            })
+            .collect();
+        Some(Self {
+            vertices,
+            indices,
+            material,
+            has_uvs: uvs.is_some(),
+        })
     }
 
-    let normals = mesh.normals_raw_opt();
-    let tangents = mesh.tangents_raw_opt().zip(mesh.bitangents_raw_opt());
-    let uvs = mesh.texture_coords_raw_opt(uv_channel);
-    // Assimp fills in missing colors with black
-    let colors = mesh
-        .vertex_colors_raw_opt(0)
-        .filter(|_| vertex_colors != VertexColors::Ignored)
-        .filter(|colors| colors.iter().any(|c| c.r > 0.0 || c.g > 0.0 || c.b > 0.0));
-    let vertices = mesh
-        .vertices_raw()
-        .iter()
-        .enumerate()
-        .map(|(i, position)| {
-            let (tangent, bitangent) = tangents
-                .map_or(([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), |(t, b)| {
-                    ([t[i].x, t[i].y, t[i].z], [b[i].x, b[i].y, b[i].z])
-                });
-            Vertex {
-                position: [position.x, position.y, position.z],
-                uv: uvs.map_or([0.0, 0.0], |uv| [uv[i].x, uv[i].y]),
-                normal: normals.map_or([0.0, 1.0, 0.0], |n| [n[i].x, n[i].y, n[i].z]),
-                tangent,
-                bitangent,
-                bone_ids: [0; 4],
-                bone_weights: [0.0; 4],
-                color: colors.map_or([255; 4], |c| {
-                    pack_color([c[i].r, c[i].g, c[i].b, c[i].a], vertex_colors)
-                }),
+    // Vertices without a bone follow their node
+    fn attach_bones(&mut self, mesh: &Mesh, skeleton: &mut Skeleton, node_index: usize) {
+        for bone in mesh.bones() {
+            let index = skeleton.bone_index(&bone.name(), bone.offset_matrix().into());
+            for weight in bone.weights_raw() {
+                if let Some(vertex) = self.vertices.get_mut(weight.mVertexId as usize) {
+                    vertex.add_bone(index, weight.mWeight);
+                }
             }
-        })
-        .collect();
-    Some((vertices, indices, uvs.is_some()))
+        }
+        if self.vertices.iter().any(|v| v.bone_weights == [0.0; 4]) {
+            let node_bone = skeleton.node_bone_index(node_index);
+            for vertex in &mut self.vertices {
+                if vertex.bone_weights == [0.0; 4] {
+                    vertex.add_bone(node_bone, 1.0);
+                }
+            }
+        }
+        for vertex in &mut self.vertices {
+            let total: f32 = vertex.bone_weights.iter().sum();
+            vertex.bone_weights = vertex.bone_weights.map(|w| w / total);
+        }
+    }
+}
+
+// Every mesh so far, joined into one set of buffers
+#[derive(Default)]
+struct Meshes {
+    vertices: Vec<Vertex>,
+    indices: Vec<u32>,
+    batches: Vec<MeshBatch>,
+    has_uvs: bool,
+}
+
+impl Meshes {
+    // After its bones, which refer to vertices by their original index
+    fn add(
+        &mut self,
+        mut mesh: MeshData,
+        instance_range: Range<u32>,
+    ) -> Result<(), Box<dyn Error>> {
+        repair_normals(&mut mesh.vertices, &mut mesh.indices);
+
+        let first_index = u32::try_from(self.indices.len())?;
+        let base_vertex = i32::try_from(self.vertices.len())?;
+        self.vertices.extend(mesh.vertices);
+        self.indices.extend(mesh.indices);
+        self.has_uvs |= mesh.has_uvs;
+        self.batches.push(MeshBatch {
+            index_range: first_index..u32::try_from(self.indices.len())?,
+            base_vertex,
+            instance_range,
+            material: mesh.material,
+        });
+        Ok(())
+    }
 }
 
 fn pack_color([r, g, b, a]: [f32; 4], vertex_colors: VertexColors) -> [u8; 4] {
@@ -317,40 +319,21 @@ fn static_geometry(
     uv_channel: usize,
     materials: &[Material],
 ) -> Result<Geometry, Box<dyn Error>> {
-    let mut vertices = Vec::<Vertex>::new();
-    let mut indices = Vec::<u32>::new();
-    let mut batches = Vec::<MeshBatch>::new();
+    let mut meshes = Meshes::default();
     let mut scene_to_gpu = vec![None; scene.num_meshes()];
-    let mut has_uvs = false;
-
     for (scene_index, gpu_slot) in scene_to_gpu.iter_mut().enumerate() {
-        let Some(mesh) = scene.mesh(scene_index) else {
-            continue;
-        };
-        let material = mesh.material_index().min(materials.len() - 1);
-        let Some((mut mesh_vertices, mut mesh_indices, mesh_has_uvs)) =
-            mesh_vertices(&mesh, uv_channel, materials[material].vertex_colors)
+        let Some(mesh) = scene
+            .mesh(scene_index)
+            .and_then(|mesh| MeshData::read(&mesh, uv_channel, materials))
         else {
             continue;
         };
-        has_uvs |= mesh_has_uvs;
-        repair_normals(&mut mesh_vertices, &mut mesh_indices);
-
-        let first_index = u32::try_from(indices.len())?;
-        let base_vertex = i32::try_from(vertices.len())?;
-        vertices.extend(mesh_vertices);
-        indices.extend(mesh_indices);
-
-        *gpu_slot = Some(batches.len());
-        batches.push(MeshBatch {
-            index_range: first_index..u32::try_from(indices.len())?,
-            base_vertex,
-            instance_range: 0..0,
-            material,
-        });
+        *gpu_slot = Some(meshes.batches.len());
+        // The instances are found below
+        meshes.add(mesh, 0..0)?;
     }
 
-    let mut instance_batches = vec![Vec::<(Instance, Vec3)>::new(); batches.len()];
+    let mut instance_batches = vec![Vec::<(Instance, Vec3)>::new(); meshes.batches.len()];
     let mut bounds = AABB::empty();
     if let Some(root) = scene.root_node() {
         visit_node(
@@ -366,7 +349,7 @@ fn static_geometry(
     let instance_count = instance_batches.iter().map(Vec::len).sum();
     let mut instances = Vec::with_capacity(instance_count);
     let mut instance_centers = Vec::with_capacity(instance_count);
-    for (batch, mesh_instances) in batches.iter_mut().zip(instance_batches) {
+    for (batch, mesh_instances) in meshes.batches.iter_mut().zip(instance_batches) {
         let first_instance = u32::try_from(instances.len())?;
         for (instance, center) in mesh_instances {
             instances.push(instance);
@@ -376,19 +359,15 @@ fn static_geometry(
     }
 
     Ok(Geometry {
-        vertices,
-        indices,
+        meshes,
         instances,
         instance_centers,
-        batches,
         bounds,
-        has_uvs,
         animation: None,
     })
 }
 
-// Vertices without a bone follow their node. None when there are more bones
-// than the shader holds.
+// None when there are more bones than the shader holds
 fn animated_geometry(
     scene: &Scene,
     uv_channel: usize,
@@ -398,57 +377,18 @@ fn animated_geometry(
         return Ok(None);
     };
     let (mut skeleton, nodes) = Skeleton::from_scene(root);
-    let mut vertices = Vec::<Vertex>::new();
-    let mut indices = Vec::<u32>::new();
-    let mut batches = Vec::<MeshBatch>::new();
-    let mut has_uvs = false;
-
+    let mut meshes = Meshes::default();
     for (node_index, node) in nodes.iter().enumerate() {
         for scene_index in node.mesh_indices_iter() {
             let Some(mesh) = scene.mesh(scene_index) else {
                 continue;
             };
-            let material = mesh.material_index().min(materials.len() - 1);
-            let Some((mut mesh_vertices, mut mesh_indices, mesh_has_uvs)) =
-                mesh_vertices(&mesh, uv_channel, materials[material].vertex_colors)
-            else {
+            let Some(mut data) = MeshData::read(&mesh, uv_channel, materials) else {
                 continue;
             };
-            has_uvs |= mesh_has_uvs;
-
-            for bone in mesh.bones() {
-                let index = skeleton.bone_index(&bone.name(), bone.offset_matrix().into());
-                for weight in bone.weights_raw() {
-                    if let Some(vertex) = mesh_vertices.get_mut(weight.mVertexId as usize) {
-                        vertex.add_bone(index, weight.mWeight);
-                    }
-                }
-            }
-            if mesh_vertices.iter().any(|v| v.bone_weights == [0.0; 4]) {
-                let node_bone = skeleton.node_bone_index(node_index);
-                for vertex in &mut mesh_vertices {
-                    if vertex.bone_weights == [0.0; 4] {
-                        vertex.add_bone(node_bone, 1.0);
-                    }
-                }
-            }
-            for vertex in &mut mesh_vertices {
-                let total: f32 = vertex.bone_weights.iter().sum();
-                vertex.bone_weights = vertex.bone_weights.map(|w| w / total);
-            }
-            // After the bones, which refer to vertices by their original index
-            repair_normals(&mut mesh_vertices, &mut mesh_indices);
-
-            let first_index = u32::try_from(indices.len())?;
-            let base_vertex = i32::try_from(vertices.len())?;
-            vertices.extend(mesh_vertices);
-            indices.extend(mesh_indices);
-            batches.push(MeshBatch {
-                index_range: first_index..u32::try_from(indices.len())?,
-                base_vertex,
-                instance_range: batches.len() as u32..batches.len() as u32 + 1,
-                material,
-            });
+            data.attach_bones(&mesh, &mut skeleton, node_index);
+            let instance = meshes.batches.len() as u32;
+            meshes.add(data, instance..instance + 1)?;
         }
     }
 
@@ -464,12 +404,13 @@ fn animated_geometry(
     let mut rest_pose = Vec::new();
     skeleton.pose(None, &mut rest_pose);
     let mut bounds = AABB::empty();
-    let mut instance_centers = Vec::with_capacity(batches.len());
-    for batch in &batches {
+    let mut instance_centers = Vec::with_capacity(meshes.batches.len());
+    for batch in &meshes.batches {
         let mut batch_bounds = AABB::empty();
-        let range = &indices[batch.index_range.start as usize..batch.index_range.end as usize];
+        let range =
+            &meshes.indices[batch.index_range.start as usize..batch.index_range.end as usize];
         for &index in range {
-            let vertex = &vertices[batch.base_vertex as usize + index as usize];
+            let vertex = &meshes.vertices[batch.base_vertex as usize + index as usize];
             batch_bounds.expand_to_include_point(vertex.skinned_position(&rest_pose).into());
         }
         bounds.expand_to_include_aabb(&batch_bounds);
@@ -482,13 +423,10 @@ fn animated_geometry(
     };
     let animations = Animation::load_all(scene, &skeleton);
     Ok(Some(Geometry {
-        instances: vec![identity; batches.len()],
+        instances: vec![identity; meshes.batches.len()],
         instance_centers,
-        vertices,
-        indices,
-        batches,
+        meshes,
         bounds,
-        has_uvs,
         animation: Some(AnimationData {
             skeleton,
             animations,
@@ -552,356 +490,22 @@ fn up_axis_conversion(axis: i32, sign: i32) -> Mat4 {
     }
 }
 
-fn diffuse_uv_channel(scene: &Scene) -> usize {
-    scene
-        .materials()
-        .filter_map(|material| {
-            material
-                .texture(TextureType::BaseColor, 0)
-                .or_else(|| material.texture(TextureType::Diffuse, 0))
-        })
-        .map(|texture| texture.uv_index as usize)
-        .find(|&channel| channel > 0)
-        .unwrap_or(0)
-}
-
-fn load_materials(
-    scene: &Scene,
-    model_dir: &Path,
-    overrides: TextureOverrides,
-    textures: &mut TextureLoader,
-) -> Vec<Material> {
-    let texture_source = |material: &SceneMaterial, types: &[TextureType]| {
-        types
-            .iter()
-            .find_map(|&texture_type| material.texture(texture_type, 0))
-            .and_then(|texture| resolve_texture_path(model_dir, &texture.path, scene))
-    };
-    let override_source = |path: Option<&Path>| path.map(TextureSource::from_argument);
-
-    let mut materials: Vec<Material> = scene
-        .materials()
-        .enumerate()
-        .map(|(index, material)| {
-            let diffuse = override_source(overrides.diffuse).or_else(|| {
-                texture_source(&material, &[TextureType::Diffuse, TextureType::BaseColor])
-            });
-            let normal = override_source(overrides.normal).or_else(|| {
-                texture_source(&material, &[TextureType::Normals, TextureType::Height])
-            });
-            let opacity = texture_source(&material, &[TextureType::Opacity]);
-
-            let has_opacity_texture = opacity.is_some();
-            let mut result = Material {
-                diffuse: textures.load_with_opacity(diffuse, opacity, TextureRole::Diffuse),
-                normal: textures.load(normal, TextureRole::Normal),
-                ..material_properties(&material)
-            };
-            if has_opacity_texture && result.alpha_mode == AlphaMode::Opaque {
-                result.alpha_mode = texture_alpha_mode(&textures.textures[result.diffuse].image);
-            }
-
-            // Only glTF says to multiply the two. Elsewhere the colors are often a
-            // copy of the texture, or data for a game.
-            let textured =
-                textures.textures[result.diffuse].image != TextureImage::default_diffuse();
-            if textured && result.vertex_colors == VertexColors::Srgb {
-                result.vertex_colors = VertexColors::Ignored;
-            }
-            let colored = || {
-                scene
-                    .meshes()
-                    .any(|mesh| mesh.material_index() == index && mesh.has_vertex_colors(0))
-            };
-            if is_placeholder(&material, &result) && (textured || colored()) {
-                result.base_color = [1.0; 4];
-            }
-            result
-        })
-        .collect();
-
-    if materials.is_empty() {
-        materials.push(Material {
-            diffuse: textures.load(override_source(overrides.diffuse), TextureRole::Diffuse),
-            normal: textures.load(override_source(overrides.normal), TextureRole::Normal),
-            ..Material::default()
-        });
-    }
-    materials
-}
-
-// Assimp's stand-in for a missing material, which would darken other colors
-fn is_placeholder(material: &SceneMaterial, properties: &Material) -> bool {
-    let [r, g, b, _] = properties.base_color;
-    properties.vertex_colors != VertexColors::Linear
-        && matches!(material.name().as_str(), "" | "DefaultMaterial")
-        && r == g
-        && g == b
-        && (r == 0.6 || r == 0.8)
-}
-
-fn texture_alpha_mode(image: &TextureImage) -> AlphaMode {
-    if !image.has_transparency() {
-        return AlphaMode::Opaque;
-    }
-    // Soft edges at most make a cutout, as blending doesn't sort the
-    // surfaces within a mesh
-    let pixels = image.pixels.as_chunks::<4>().0;
-    let partial = pixels.iter().filter(|p| (16..240).contains(&p[3])).count();
-    if partial * 10 < pixels.len() {
-        AlphaMode::Mask
-    } else {
-        AlphaMode::Blend
-    }
-}
-
-fn material_properties(material: &SceneMaterial) -> Material {
-    let mut result = Material::default();
-
-    if let Some(color) = material.base_color().or_else(|| {
-        material
-            .diffuse_color()
-            .map(|c| asset_importer::Color4D::new(c.x, c.y, c.z, 1.0))
-    }) {
-        result.base_color = [color.x, color.y, color.z, color.w];
-    }
-    // Zero comes from exporters that write transparency instead, like "Tr 1.0"
-    let opacity = material
-        .opacity()
-        .filter(|&opacity| opacity > 0.0)
-        .unwrap_or(1.0);
-    // Not multiplied, as glTF's opacity is its base color's alpha again
-    result.base_color[3] = result.base_color[3].min(opacity);
-
-    let gltf_alpha_mode = material
-        .get_string_property_str("$mat.gltf.alphaMode")
-        .ok()
-        .flatten();
-    if gltf_alpha_mode.is_some() {
-        result.vertex_colors = VertexColors::Linear;
-    }
-    result.alpha_mode = match gltf_alpha_mode.as_deref() {
-        Some("MASK") => AlphaMode::Mask,
-        Some("BLEND") => AlphaMode::Blend,
-        // glTF ignores alpha unless the material asks for it
-        Some(_) => AlphaMode::Opaque,
-        None if opacity < 1.0 => AlphaMode::Blend,
-        None => AlphaMode::Opaque,
-    };
-    if let Ok(Some(cutoff)) = material.get_float_property_str("$mat.gltf.alphaCutoff") {
-        result.alpha_cutoff = cutoff;
-    }
-
-    let mut specular = 0.0f32;
-    if let Some(shininess) = material.shininess().filter(|&s| s > 0.0) {
-        result.shininess = shininess.clamp(8.0, 256.0);
-        specular = specular.max(0.2);
-    }
-    for strength in [
-        material.shininess_strength(),
-        material.reflectivity(),
-        material
-            .specular_color()
-            .map(|color| color.x.max(color.y).max(color.z)),
-        material.metallic_factor(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        specular = specular.max(strength.clamp(0.0, 1.0));
-    }
-    if let Some(roughness) = material.roughness_factor() {
-        let smoothness = 1.0 - roughness.clamp(0.0, 1.0);
-        result.shininess = (smoothness * 120.0 + 8.0).clamp(8.0, 256.0);
-        specular = specular.max(smoothness * 0.35);
-    }
-    result.specular_strength = specular;
-
-    result
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum TextureSource {
-    File(PathBuf),
-    // Index into the scene's embedded textures
-    Embedded(usize),
-}
-
-impl TextureSource {
-    // "*N" refers to embedded texture N, anything else is a file
-    fn parse_embedded(path: &str) -> Option<Self> {
-        path.strip_prefix('*')?.parse().ok().map(Self::Embedded)
-    }
-
-    fn from_argument(path: &Path) -> Self {
-        path.to_str()
-            .and_then(Self::parse_embedded)
-            .unwrap_or_else(|| Self::File(path.to_path_buf()))
-    }
-}
-
-// Windows rules split on both \ and /
-fn file_name(path: &str) -> &str {
-    Utf8WindowsPath::new(path).file_name().unwrap_or(path)
-}
-
-// Paths are often from the authoring machine, so also look next to the model
-fn resolve_texture_path(model_dir: &Path, path: &str, scene: &Scene) -> Option<TextureSource> {
-    if path.is_empty() {
-        return None;
-    }
-    if let Some(source) = TextureSource::parse_embedded(path) {
-        return Some(source);
-    }
-
-    let name = file_name(path);
-    if let Some(index) = scene.textures().position(|texture| {
-        texture
-            .filename_str()
-            .is_some_and(|embedded| embedded == path || file_name(&embedded) == name)
-    }) {
-        return Some(TextureSource::Embedded(index));
-    }
-
-    Some(TextureSource::File(resolve_file_path(model_dir, path)))
-}
-
-fn resolve_file_path(model_dir: &Path, path: &str) -> PathBuf {
-    let native = Path::new(path);
-    if native.is_absolute() && native.exists() {
-        return native.to_path_buf();
-    }
-
-    let written = Utf8WindowsPath::new(path);
-
-    // From another machine: C:\..., \\server\... or /home/...
-    if written.has_root() || written.components().has_prefix() {
-        return model_dir.join(file_name(path));
-    }
-
-    model_dir.join(
-        written
-            .components()
-            .map(|component| component.as_str())
-            .collect::<PathBuf>(),
-    )
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum TextureRole {
-    Diffuse,
-    Normal,
-}
-
-struct TextureLoader<'a> {
-    scene: &'a Scene,
-    textures: Vec<ModelTexture>,
-    // By the texture, the one holding its opacity, and what it's for
-    cache: HashMap<(Option<TextureSource>, Option<TextureSource>, TextureRole), usize>,
-}
-
-impl<'a> TextureLoader<'a> {
-    fn new(scene: &'a Scene) -> Self {
-        Self {
-            scene,
-            textures: Vec::new(),
-            cache: HashMap::new(),
-        }
-    }
-
-    fn load(&mut self, source: Option<TextureSource>, role: TextureRole) -> usize {
-        self.load_with_opacity(source, None, role)
-    }
-
-    fn load_with_opacity(
-        &mut self,
-        source: Option<TextureSource>,
-        opacity: Option<TextureSource>,
-        role: TextureRole,
-    ) -> usize {
-        // Often the same file, with the opacity already in its alpha
-        let opacity = opacity.filter(|opacity| source.as_ref() != Some(opacity));
-        let key = (source, opacity, role);
-        if let Some(&index) = self.cache.get(&key) {
-            return index;
-        }
-
-        let fallback = match role {
-            TextureRole::Diffuse => TextureImage::default_diffuse,
-            TextureRole::Normal => TextureImage::flat_normal,
-        };
-        let mut image = match &key.0 {
-            None => fallback(),
-            Some(source) => self.decode(source).unwrap_or_else(|error| {
-                eprintln!("Warning: {error}, using a default texture");
-                fallback()
-            }),
-        };
-        if let Some(opacity) = &key.1 {
-            match self.decode(opacity) {
-                Ok(opacity) => image = image.with_opacity(opacity),
-                Err(error) => eprintln!("Warning: {error}, ignoring its opacity"),
-            }
-        }
-
-        let index = self.textures.len();
-        self.textures.push(ModelTexture {
-            image,
-            srgb: role == TextureRole::Diffuse,
-        });
-        self.cache.insert(key, index);
-        index
-    }
-
-    fn decode(&self, source: &TextureSource) -> Result<TextureImage, String> {
-        match source {
-            TextureSource::File(path) => TextureImage::from_file(path)
-                .map_err(|error| format!("failed to load texture {}: {error}", path.display())),
-            TextureSource::Embedded(index) => {
-                let texture = self
-                    .scene
-                    .texture(*index)
-                    .ok_or_else(|| format!("embedded texture *{index} does not exist"))?;
-                let data = texture.data_ref().map_err(|error| {
-                    format!("failed to read embedded texture *{index}: {error}")
-                })?;
-                match data {
-                    TextureDataRef::Compressed(bytes) => {
-                        TextureImage::from_memory(bytes).map_err(|error| {
-                            format!("failed to decode embedded texture *{index}: {error}")
-                        })
-                    }
-                    TextureDataRef::Texels(texels) => Ok(TextureImage {
-                        width: texture.width(),
-                        height: texture.height(),
-                        pixels: texels.iter().flat_map(|t| [t.r, t.g, t.b, t.a]).collect(),
-                    }),
-                }
-            }
-        }
-    }
-
-    fn finish(self) -> Vec<ModelTexture> {
-        self.textures
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    const SPOT: &str = "tests/fixtures/spot";
+    pub const SPOT: &str = "tests/fixtures/spot";
 
-    fn load(name: &str) -> ModelData {
+    pub fn load(name: &str) -> ModelData {
         load_with(name, TextureOverrides::default())
     }
 
-    fn load_with(name: &str, overrides: TextureOverrides) -> ModelData {
+    pub fn load_with(name: &str, overrides: TextureOverrides) -> ModelData {
         let path = Path::new(SPOT).join(name);
         ModelData::load(&path, overrides).unwrap_or_else(|e| panic!("{name}: {e}"))
     }
 
-    fn assert_valid_geometry(model: &ModelData) {
+    pub fn assert_valid_geometry(model: &ModelData) {
         assert!(!model.vertices.is_empty());
         assert!(!model.indices.is_empty());
         assert_eq!(model.indices.len() % 3, 0);
@@ -1005,140 +609,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn untextured_material_uses_defaults() {
-        let model = load("spot_triangulated.obj");
-        let material = &model.materials[model.batches[0].material];
-        assert_eq!(
-            model.textures[material.diffuse].image,
-            TextureImage::default_diffuse()
-        );
-        assert_eq!(
-            model.textures[material.normal].image,
-            TextureImage::flat_normal()
-        );
-        assert!(model.textures[material.diffuse].srgb);
-        assert!(!model.textures[material.normal].srgb);
-    }
-
-    // The shader multiplies the texture by the material's color
-    #[test]
-    fn untextured_materials_keep_their_color() {
-        let model = ModelData::load(
-            Path::new("tests/fixtures/character/character_animated.fbx"),
-            TextureOverrides::default(),
-        )
-        .unwrap();
-        assert!(model.materials.iter().any(|m| m.base_color != [1.0; 4]));
-        for material in &model.materials {
-            let texture = &model.textures[material.diffuse].image;
-            assert_eq!(texture.pixels, [255; 4], "{:?}", material.base_color);
-        }
-    }
-
-    #[test]
-    fn texture_override_applies_to_every_material() {
-        let texture = Path::new(SPOT).join("spot_texture.png");
-        let model = load_with(
-            "spot_triangulated.obj",
-            TextureOverrides {
-                diffuse: Some(&texture),
-                normal: None,
-            },
-        );
-        let expected = TextureImage::from_file(&texture).unwrap();
-        for material in &model.materials {
-            assert_eq!(model.textures[material.diffuse].image, expected);
-            assert_eq!(material.base_color, [1.0; 4]);
-        }
-    }
-
-    #[test]
-    fn missing_override_falls_back() {
-        let model = load_with(
-            "spot_triangulated.obj",
-            TextureOverrides {
-                diffuse: Some(Path::new("missing.png")),
-                normal: Some(Path::new("missing_normal.png")),
-            },
-        );
-        let material = &model.materials[0];
-        assert_eq!(
-            model.textures[material.diffuse].image,
-            TextureImage::default_diffuse()
-        );
-        assert_eq!(
-            model.textures[material.normal].image,
-            TextureImage::flat_normal()
-        );
-    }
-
-    #[test]
-    fn gltf_materials_and_embedded_texture() {
-        let model = ModelData::load(
-            Path::new("tests/fixtures/gltf/alpha_modes.gltf"),
-            TextureOverrides::default(),
-        )
-        .unwrap();
-        assert_valid_geometry(&model);
-        assert!(model.has_uvs);
-
-        let material = |name_index: usize| {
-            let batch = &model.batches[name_index];
-            &model.materials[batch.material]
-        };
-        let masked = material(0);
-        let blended = material(1);
-
-        assert_eq!(masked.alpha_mode, AlphaMode::Mask);
-        assert!((masked.alpha_cutoff - 0.25).abs() < 1e-6);
-        assert_eq!(masked.base_color, [1.0, 0.5, 0.25, 1.0]);
-        // Assimp also derives a shininess from roughness, which sets the 0.2 floor
-        assert!((masked.shininess - 68.0).abs() < 1e-3);
-        assert!((masked.specular_strength - 0.2).abs() < 1e-6);
-
-        assert_eq!(blended.alpha_mode, AlphaMode::Blend);
-        assert_eq!(blended.specular_strength, 1.0);
-
-        let opaque = material(2);
-        assert_eq!(opaque.base_color[3], 0.5);
-        assert_eq!(opaque.alpha_mode, AlphaMode::Opaque);
-
-        assert_eq!(masked.diffuse, blended.diffuse);
-        let texture = &model.textures[masked.diffuse].image;
-        assert_eq!((texture.width, texture.height), (2, 2));
-        assert_eq!(&texture.pixels[0..4], &[255, 0, 0, 255]);
-        assert!(texture.has_transparency());
-    }
-
-    #[test]
-    fn mtl_transparency() {
-        let model = ModelData::load(
-            Path::new("tests/fixtures/obj/transparency.obj"),
-            TextureOverrides::default(),
-        )
-        .unwrap();
-        assert_valid_geometry(&model);
-        assert_eq!(model.batches.len(), 3);
-        let material = |batch: usize| &model.materials[model.batches[batch].material];
-
-        let glass = material(0);
-        assert_eq!(glass.base_color, [0.0, 0.0, 1.0, 0.2]);
-        assert_eq!(glass.alpha_mode, AlphaMode::Blend);
-
-        let inverted = material(1);
-        assert_eq!(inverted.base_color, [0.0, 1.0, 0.0, 1.0]);
-        assert_eq!(inverted.alpha_mode, AlphaMode::Opaque);
-
-        let cutout = material(2);
-        assert_eq!(cutout.base_color, [1.0; 4]);
-        assert_eq!(cutout.alpha_mode, AlphaMode::Mask);
-        let texture = &model.textures[cutout.diffuse].image;
-        assert_eq!((texture.width, texture.height), (2, 2));
-        assert_eq!(texture.pixels[..8], [255, 255, 255, 0, 255, 255, 255, 255]);
-    }
-
-    fn load_colored(name: &str, overrides: TextureOverrides) -> ModelData {
+    pub fn load_colored(name: &str, overrides: TextureOverrides) -> ModelData {
         let path = Path::new("tests/fixtures/colored").join(name);
         ModelData::load(&path, overrides).unwrap()
     }
@@ -1162,12 +633,6 @@ mod tests {
             colors,
             [[0, 0, 0, 255], [188, 188, 188, 128], [255, 137, 13, 255]]
         );
-    }
-
-    #[test]
-    fn unnamed_gltf_materials_keep_their_color() {
-        let model = load_colored("linear.gltf", TextureOverrides::default());
-        assert_eq!(model.materials[0].base_color, [0.6, 0.6, 0.6, 1.0]);
     }
 
     #[test]
@@ -1200,25 +665,6 @@ mod tests {
         };
         let ply = load_colored("cube.ply", missing);
         assert!(!ply.vertices.iter().all(is_white));
-    }
-
-    #[test]
-    fn opacity_textures_blend_unless_cut_out() {
-        let with_alphas = |alphas: &[u8]| TextureImage {
-            width: alphas.len() as u32,
-            height: 1,
-            pixels: alphas.iter().flat_map(|&a| [255, 255, 255, a]).collect(),
-        };
-        let mode = |alphas: &[u8]| texture_alpha_mode(&with_alphas(alphas));
-        assert_eq!(mode(&[255; 16]), AlphaMode::Opaque);
-        assert_eq!(mode(&[0, 255, 0, 255]), AlphaMode::Mask);
-        assert_eq!(mode(&[128; 16]), AlphaMode::Blend);
-        assert_eq!(mode(&[0, 80, 160, 255]), AlphaMode::Blend);
-
-        let mut edge = [255; 32];
-        edge[..15].fill(0);
-        edge[15] = 128;
-        assert_eq!(mode(&edge), AlphaMode::Mask);
     }
 
     #[test]
@@ -1361,45 +807,6 @@ mod tests {
     #[test]
     fn static_models_have_no_animation() {
         assert!(load("spot_triangulated.obj").animation.is_none());
-    }
-
-    #[test]
-    fn embedded_references() {
-        assert_eq!(
-            TextureSource::parse_embedded("*3"),
-            Some(TextureSource::Embedded(3))
-        );
-        assert_eq!(TextureSource::parse_embedded("*x"), None);
-        assert_eq!(TextureSource::parse_embedded("tex.png"), None);
-        assert_eq!(
-            TextureSource::from_argument(Path::new("*0")),
-            TextureSource::Embedded(0)
-        );
-    }
-
-    #[test]
-    fn file_paths_resolve_next_to_model() {
-        let dir = Path::new("models");
-        assert_eq!(resolve_file_path(dir, "tex.png"), dir.join("tex.png"));
-        assert_eq!(
-            resolve_file_path(dir, r"C:\Users\artist\tex.png"),
-            dir.join("tex.png")
-        );
-        assert_eq!(
-            resolve_file_path(dir, "/home/artist/missing/tex.png"),
-            dir.join("tex.png")
-        );
-        assert_eq!(
-            resolve_file_path(dir, r"\\server\share\tex.png"),
-            dir.join("tex.png")
-        );
-        let in_textures = dir.join("textures").join("tex.png");
-        assert_eq!(resolve_file_path(dir, r"textures\tex.png"), in_textures);
-        assert_eq!(resolve_file_path(dir, "textures/tex.png"), in_textures);
-        assert_eq!(
-            resolve_file_path(dir, r"..\shared\tex.png"),
-            dir.join("..").join("shared").join("tex.png")
-        );
     }
 
     #[test]

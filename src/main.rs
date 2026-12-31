@@ -17,9 +17,12 @@ pub mod gpu_memory;
 pub mod gpu_model;
 pub mod input;
 pub mod keys;
+pub mod material;
 pub mod model;
 pub mod profile;
 pub mod renderer;
+pub mod scene;
+pub mod still;
 pub mod texture;
 
 fn main() -> ExitCode {
@@ -49,9 +52,9 @@ fn main() -> ExitCode {
 
     // Dropping the app restores the terminal, so errors print normally
     let result = if let Some(path) = &args.image {
-        app::save_image(&args, &config, path)
+        still::save_image(&args, &config, path)
     } else if args.once {
-        app::print_once(&args, &config)
+        still::print_once(&args, &config)
     } else {
         App::new(args, config).and_then(|mut app| app.run())
     };
