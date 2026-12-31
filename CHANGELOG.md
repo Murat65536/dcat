@@ -6,6 +6,11 @@
 
 - Vertex colors, so colored scans no longer show up grey.
 
+### Fixed
+
+- Closing the terminal window left dcat running in the background, using a whole CPU core.
+- Textures were too dark on models without materials.
+
 ## v1.8.0
 
 ### Added

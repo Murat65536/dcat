@@ -1,6 +1,6 @@
 use std::{
     error::Error,
-    io,
+    io::{self, IsTerminal},
     path::Path,
     sync::{
         Arc,
@@ -33,6 +33,10 @@ use crate::{
 
 // Waiting for input can wake up late, so the end of each frame is spent spinning
 const SPIN_MARGIN: Duration = Duration::from_millis(2);
+
+// crossterm waits in whole milliseconds and spins for the rest, but doesn't look
+// for input at all without any time left
+const MIN_INPUT_WAIT: Duration = Duration::from_micros(100);
 
 // A typical cell, so dragging feels the same in every terminal
 const CELL_PIXELS: Vec2 = Vec2::new(10.0, 20.0);
@@ -84,6 +88,7 @@ pub struct App {
     should_quit: bool,
     last_drawn: Option<SceneState>,
     quit_signal: Arc<AtomicBool>,
+    in_terminal: bool,
 
     camera: Camera,
     base_model_matrix: Mat4,
@@ -270,6 +275,7 @@ impl App {
             should_quit: false,
             last_drawn: None,
             quit_signal,
+            in_terminal: io::stdout().is_terminal(),
             camera,
             base_model_matrix,
             spin_angle: 0.0,
@@ -282,7 +288,12 @@ impl App {
     }
 
     fn quit_requested(&self) -> bool {
-        self.should_quit || self.quit_signal.load(Ordering::Relaxed)
+        self.should_quit || self.quit_signal.load(Ordering::Relaxed) || self.terminal_closed()
+    }
+
+    // There's no signal for this when started by another program, like a file manager
+    fn terminal_closed(&self) -> bool {
+        self.in_terminal && !io::stdout().is_terminal()
     }
 
     pub fn run(&mut self) -> Result<(), Box<dyn Error>> {
@@ -382,6 +393,7 @@ impl App {
             let timeout = deadline
                 .saturating_duration_since(Instant::now())
                 .saturating_sub(SPIN_MARGIN);
+            let timeout = Duration::from_millis(timeout.as_millis() as u64) + MIN_INPUT_WAIT;
             if !event::poll(timeout)? {
                 break;
             }

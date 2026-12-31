@@ -16,7 +16,8 @@ exclude = ["tests/"]
 asset-importer = { version = "0.9.0", features = ["bytemuck", "glam", "prebuilt", "static-link"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 clap = { version = "4.6.7", features = ["derive"] }
-crossterm = "0.29.0"
+# The default input reader hangs when the terminal closes
+crossterm = { version = "0.29.0", features = ["use-dev-tty"] }
 glam = { version = "0.34.3", features = ["bytemuck"] }
 image = "0.25.10"
 input_query = "0.5.4"

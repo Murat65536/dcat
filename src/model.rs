@@ -608,13 +608,12 @@ fn load_materials(
             if textured && result.vertex_colors == VertexColors::Srgb {
                 result.vertex_colors = VertexColors::Ignored;
             }
-            // The grey that Assimp gives files without materials would darken them
-            if result.vertex_colors != VertexColors::Ignored
-                && matches!(material.name().as_str(), "" | "DefaultMaterial")
-                && scene
+            let colored = || {
+                scene
                     .meshes()
                     .any(|mesh| mesh.material_index() == index && mesh.has_vertex_colors(0))
-            {
+            };
+            if is_placeholder(&material, &result) && (textured || colored()) {
                 result.base_color = [1.0; 4];
             }
             result
@@ -629,6 +628,16 @@ fn load_materials(
         });
     }
     materials
+}
+
+// Assimp's stand-in for a missing material, which would darken other colors
+fn is_placeholder(material: &SceneMaterial, properties: &Material) -> bool {
+    let [r, g, b, _] = properties.base_color;
+    properties.vertex_colors != VertexColors::Linear
+        && matches!(material.name().as_str(), "" | "DefaultMaterial")
+        && r == g
+        && g == b
+        && (r == 0.6 || r == 0.8)
 }
 
 fn texture_alpha_mode(image: &TextureImage) -> AlphaMode {
@@ -1040,6 +1049,7 @@ mod tests {
         let expected = TextureImage::from_file(&texture).unwrap();
         for material in &model.materials {
             assert_eq!(model.textures[material.diffuse].image, expected);
+            assert_eq!(material.base_color, [1.0; 4]);
         }
     }
 
@@ -1152,6 +1162,12 @@ mod tests {
             colors,
             [[0, 0, 0, 255], [188, 188, 188, 128], [255, 137, 13, 255]]
         );
+    }
+
+    #[test]
+    fn unnamed_gltf_materials_keep_their_color() {
+        let model = load_colored("linear.gltf", TextureOverrides::default());
+        assert_eq!(model.materials[0].base_color, [0.6, 0.6, 0.6, 1.0]);
     }
 
     #[test]

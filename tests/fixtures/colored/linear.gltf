@@ -22,7 +22,8 @@
           "attributes": {
             "POSITION": 0,
             "COLOR_0": 1
-          }
+          },
+          "material": 0
         }
       ]
     }
@@ -67,6 +68,18 @@
       "componentType": 5126,
       "count": 3,
       "type": "VEC4"
+    }
+  ],
+  "materials": [
+    {
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.6,
+          0.6,
+          0.6,
+          1
+        ]
+      }
     }
   ]
 }
