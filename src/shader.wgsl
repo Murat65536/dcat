@@ -11,7 +11,6 @@ struct FrameUniforms {
     // xyz = direction, w = intensity
     fill_light: vec4<f32>,
     rim_light: vec4<f32>,
-    animated: u32,
 }
 
 // Must match animation::MAX_BONES
@@ -38,12 +37,16 @@ struct MaterialUniforms {
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
-    @location(2) normal: vec3<f32>,
-    @location(3) tangent: vec3<f32>,
-    @location(4) bitangent: vec3<f32>,
-    @location(12) bone_ids: vec4<u32>,
-    @location(13) bone_weights: vec4<f32>,
-    @location(14) color: vec4<f32>,
+    // For unpack_direction
+    @location(2) normal: u32,
+    @location(3) tangent: u32,
+    @location(4) bitangent: u32,
+    @location(12) color: vec4<f32>,
+}
+
+struct SkinInput {
+    @location(13) bones: vec4<u32>,
+    @location(14) weights: vec4<f32>,
 }
 
 struct InstanceInput {
@@ -64,6 +67,8 @@ struct VertexOutput {
     @location(3) world_bitangent: vec3<f32>,
     @location(4) world_position: vec3<f32>,
     @location(5) color: vec4<f32>,
+    // Negative when the model is mirrored, which turns its triangles around
+    @location(6) handedness: f32,
 }
 
 fn decode_srgb(color: vec3<f32>) -> vec3<f32> {
@@ -75,8 +80,43 @@ fn upper_3x3(m: mat4x4<f32>) -> mat3x3<f32> {
     return mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz);
 }
 
+// Must match vertex::NO_DIRECTION
+const NO_DIRECTION: u32 = 0x80008000u;
+
+// Folds vertex::pack_direction's square back into an octahedron
+fn unpack_direction(packed: u32) -> vec3<f32> {
+    if packed == NO_DIRECTION {
+        return vec3<f32>(0.0);
+    }
+    let square = unpack2x16snorm(packed);
+    let z = 1.0 - abs(square.x) - abs(square.y);
+    let folded = vec2<f32>(max(-z, 0.0));
+    return normalize(vec3<f32>(square + select(folded, -folded, square >= vec2<f32>(0.0)), z));
+}
+
 @vertex
 fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
+    let unmoved = mat4x4<f32>(
+        vec4<f32>(1.0, 0.0, 0.0, 0.0),
+        vec4<f32>(0.0, 1.0, 0.0, 0.0),
+        vec4<f32>(0.0, 0.0, 1.0, 0.0),
+        vec4<f32>(0.0, 0.0, 0.0, 1.0),
+    );
+    return place_vertex(vertex, instance, unmoved);
+}
+
+@vertex
+fn vs_animated(vertex: VertexInput, instance: InstanceInput, skin: SkinInput) -> VertexOutput {
+    var moved = mat4x4<f32>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    for (var i = 0u; i < 4u; i++) {
+        if skin.weights[i] > 0.0 && skin.bones[i] < MAX_BONES {
+            moved += bones[skin.bones[i]] * skin.weights[i];
+        }
+    }
+    return place_vertex(vertex, instance, moved);
+}
+
+fn place_vertex(vertex: VertexInput, instance: InstanceInput, skin: mat4x4<f32>) -> VertexOutput {
     let instance_model = mat4x4<f32>(
         instance.model_0,
         instance.model_1,
@@ -87,23 +127,6 @@ fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
     // Only rotation and uniform scale, so it can transform normals
     let frame_rotation = upper_3x3(frame.model);
     let instance_rotation = upper_3x3(instance_model);
-
-    var skin = mat4x4<f32>(
-        vec4<f32>(1.0, 0.0, 0.0, 0.0),
-        vec4<f32>(0.0, 1.0, 0.0, 0.0),
-        vec4<f32>(0.0, 0.0, 1.0, 0.0),
-        vec4<f32>(0.0, 0.0, 0.0, 1.0),
-    );
-    if frame.animated != 0u {
-        skin = mat4x4<f32>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
-        for (var i = 0u; i < 4u; i++) {
-            let weight = vertex.bone_weights[i];
-            let bone = vertex.bone_ids[i];
-            if weight > 0.0 && bone < MAX_BONES {
-                skin += bones[bone] * weight;
-            }
-        }
-    }
     let skin_rotation = upper_3x3(skin);
 
     let world_position = frame.model * instance_model * skin * vec4<f32>(vertex.position, 1.0);
@@ -111,11 +134,13 @@ fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
     var out: VertexOutput;
     out.clip_position = frame.view_projection * world_position;
     out.uv = vertex.uv;
-    out.world_normal = frame_rotation * (instance_normal * (skin_rotation * vertex.normal));
-    out.world_tangent = frame_rotation * (instance_rotation * (skin_rotation * vertex.tangent));
+    out.world_normal = frame_rotation * (instance_normal * (skin_rotation * unpack_direction(vertex.normal)));
+    out.world_tangent =
+        frame_rotation * (instance_rotation * (skin_rotation * unpack_direction(vertex.tangent)));
     out.world_bitangent =
-        frame_rotation * (instance_rotation * (skin_rotation * vertex.bitangent));
+        frame_rotation * (instance_rotation * (skin_rotation * unpack_direction(vertex.bitangent)));
     out.world_position = world_position.xyz;
+    out.handedness = determinant(frame_rotation * instance_rotation * skin_rotation);
     out.color = vec4<f32>(decode_srgb(vertex.color.rgb), vertex.color.a);
     return out;
 }
@@ -134,6 +159,15 @@ fn encode_srgb(color: vec3<f32>) -> vec3<f32> {
     return select(curve, clamped * 12.92, clamped <= vec3<f32>(0.0031308));
 }
 
+// Points out of the side that the triangle's corners run counterclockwise on
+fn flat_normal(in: VertexOutput, front_facing: bool) -> vec3<f32> {
+    let normal = normalize(cross(dpdx(in.world_position), dpdy(in.world_position)));
+    let to_camera = frame.camera_position - in.world_position;
+    let towards_camera = dot(normal, to_camera) > 0.0;
+    let outside = front_facing == (in.handedness > 0.0);
+    return select(-normal, normal, towards_camera == outside);
+}
+
 // For models without texture coordinates
 fn triplanar_color(world_position: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     var weights = pow(abs(normal), vec3<f32>(4.0));
@@ -146,8 +180,13 @@ fn triplanar_color(world_position: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
 }
 
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let geometric_normal = normalize(in.world_normal);
+fn fs_main(
+    in: VertexOutput,
+    @builtin(front_facing) front_facing: bool,
+) -> @location(0) vec4<f32> {
+    let flat_normal = flat_normal(in, front_facing);
+    let has_normal = dot(in.world_normal, in.world_normal) > 0.0;
+    let geometric_normal = select(flat_normal, normalize(in.world_normal), has_normal);
 
     // Sample everything up front, while control flow is still uniform
     let planar_color = textureSample(diffuse_texture, texture_sampler, in.uv);
@@ -171,7 +210,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(encode_srgb(diffuse_color.rgb), diffuse_color.a);
     }
 
-    let tangent_normal = normalize(normal_sample * 2.0 - vec3<f32>(1.0));
+    // Exactly zero for the 128 in a flat normal map
+    let tangent_normal = normalize((normal_sample * 255.0 - 128.0) / 127.0);
     let n = normalize(
         tangent_normal.x * normalize(in.world_tangent)
             + tangent_normal.y * normalize(in.world_bitangent)

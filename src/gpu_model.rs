@@ -61,6 +61,8 @@ struct GpuBatch {
 
 pub struct GpuModel {
     vertex_buffer: Buffer,
+    // Only for animated models
+    skin_buffer: Option<Buffer>,
     index_buffer: Buffer,
     instance_buffer: Buffer,
     batches: Vec<GpuBatch>,
@@ -83,6 +85,17 @@ impl GpuModel {
             bytemuck::cast_slice(&model.vertices),
             BufferUsages::VERTEX,
         )?;
+        let skin_buffer = if model.skins.is_empty() {
+            None
+        } else {
+            let skins = bytemuck::cast_slice(&model.skins);
+            Some(upload_model_buffer(
+                device,
+                "bone weights",
+                skins,
+                BufferUsages::VERTEX,
+            )?)
+        };
         let index_buffer = upload_model_buffer(
             device,
             "indices",
@@ -165,6 +178,7 @@ impl GpuModel {
 
         Ok(Self {
             vertex_buffer,
+            skin_buffer,
             index_buffer,
             instance_buffer,
             batches,
@@ -188,6 +202,9 @@ impl GpuModel {
     ) {
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        if let Some(skins) = &self.skin_buffer {
+            pass.set_vertex_buffer(2, skins.slice(..));
+        }
         pass.set_index_buffer(self.index_buffer.slice(..), IndexFormat::Uint32);
 
         pass.set_pipeline(opaque_pipeline);

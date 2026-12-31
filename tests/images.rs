@@ -104,3 +104,10 @@ fn vertex_colors() {
 fn narrow_window() {
     check("narrow_window", (100, 300), &[COW, "-t", COW_TEXTURE]);
 }
+
+// Two octahedra without normals, one of them mirrored
+#[test]
+#[ignore = "needs a GPU or software renderer"]
+fn flat() {
+    check("flat", (256, 256), &["gltf/flat.gltf"]);
+}

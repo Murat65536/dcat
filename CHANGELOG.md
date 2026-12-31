@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Models open several times faster, most of all large ones and binary STL and PLY files.
+- Large models need much less memory.
+- Large STL and PLY files are drawn faster.
+
 ## v1.9.0
 
 ### Added

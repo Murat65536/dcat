@@ -1,55 +1,21 @@
 use std::{error::Error, ops::Range, path::Path};
 
 use asset_importer::{
-    AABB, Importer, Scene, mesh::Mesh, node::Node, postprocess::PostProcessSteps,
+    AABB, Importer, Scene, mesh::Mesh, node::Node, postprocess::PostProcessSteps, raw::AiVector3D,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
+use rayon::prelude::*;
 
 use crate::{
     animation::{Animation, MAX_BONES, Skeleton},
     material::{
         Material, ModelTexture, TextureOverrides, VertexColors, diffuse_uv_channel, load_materials,
     },
+    plain_file::PlainFile,
+    texture::TextureImage,
+    vertex::{Skin, Triangles, Vertex, is_flat, merge_vertices, pack_direction},
 };
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct Vertex {
-    pub position: [f32; 3],
-    pub uv: [f32; 2],
-    pub normal: [f32; 3],
-    pub tangent: [f32; 3],
-    pub bitangent: [f32; 3],
-    pub bone_ids: [u32; 4],
-    pub bone_weights: [f32; 4],
-    // In sRGB, with a linear alpha
-    pub color: [u8; 4],
-}
-
-impl Vertex {
-    pub fn skinned_position(&self, bones: &[Mat4]) -> Vec3 {
-        let skin: Mat4 = self
-            .bone_ids
-            .iter()
-            .zip(self.bone_weights)
-            .filter(|&(_, weight)| weight > 0.0)
-            .map(|(&id, weight)| bones.get(id as usize).copied().unwrap_or(Mat4::IDENTITY) * weight)
-            .fold(Mat4::ZERO, |sum, matrix| sum + matrix);
-        skin.transform_point3(Vec3::from(self.position))
-    }
-
-    // Replaces the weakest if all four slots are used
-    fn add_bone(&mut self, bone: usize, weight: f32) {
-        let slot = (0..4)
-            .min_by(|&a, &b| self.bone_weights[a].total_cmp(&self.bone_weights[b]))
-            .unwrap_or(0);
-        if weight > self.bone_weights[slot] {
-            self.bone_ids[slot] = bone as u32;
-            self.bone_weights[slot] = weight;
-        }
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -57,6 +23,13 @@ pub struct Instance {
     pub model: [[f32; 4]; 4],
     // Inverse transpose of the model matrix, for transforming normals
     pub normal: [[f32; 3]; 3],
+}
+
+impl Instance {
+    const UNMOVED: Self = Self {
+        model: Mat4::IDENTITY.to_cols_array_2d(),
+        normal: Mat3::IDENTITY.to_cols_array_2d(),
+    };
 }
 
 pub struct MeshBatch {
@@ -73,6 +46,8 @@ pub struct AnimationData {
 
 pub struct ModelData {
     pub vertices: Vec<Vertex>,
+    // One for each vertex, or none if the model is still
+    pub skins: Vec<Skin>,
     pub indices: Vec<u32>,
     pub instances: Vec<Instance>,
     // In model space, for sorting blended draws
@@ -96,25 +71,75 @@ struct Geometry {
     animation: Option<AnimationData>,
 }
 
+const POST_PROCESSING: PostProcessSteps = PostProcessSteps::TRIANGULATE
+    .union(PostProcessSteps::SORT_BY_PTYPE)
+    .union(PostProcessSteps::FLIP_UVS)
+    .union(PostProcessSteps::GEN_BOUNDING_BOXES)
+    // At most four bones per vertex, as the shader expects
+    .union(PostProcessSteps::LIMIT_BONE_WEIGHTS);
+
 impl ModelData {
     pub fn load(path: &Path, overrides: TextureOverrides) -> Result<Self, Box<dyn Error>> {
-        let scene = Importer::new().import_file_with(path.as_os_str(), |b| {
-            b.with_post_process(
-                PostProcessSteps::TRIANGULATE
-                    | PostProcessSteps::GEN_NORMALS
-                    | PostProcessSteps::CALC_TANGENT_SPACE
-                    | PostProcessSteps::JOIN_IDENTICAL_VERTICES
-                    | PostProcessSteps::SORT_BY_PTYPE
-                    | PostProcessSteps::FLIP_UVS
-                    | PostProcessSteps::GEN_BOUNDING_BOXES
-                    // At most four bones per vertex, as the shader expects
-                    | PostProcessSteps::LIMIT_BONE_WEIGHTS,
-            )
-        })?;
+        // Normal maps need tangents, which Assimp calculates
+        if overrides.normal.is_none()
+            && let Some(file) = PlainFile::open(path)
+            && let Some(model) = Self::load_plain(&file, path, overrides)
+        {
+            return Ok(model);
+        }
+        Self::load_with_assimp(path, overrides)
+    }
 
+    // None if Assimp has to read it after all
+    pub fn load_plain(file: &PlainFile, path: &Path, overrides: TextureOverrides) -> Option<Self> {
+        let (sample, extension) = file.sample()?;
+        let scene = Importer::new()
+            .read_from_memory_owned(sample)
+            .with_memory_hint(extension)
+            .with_post_process(POST_PROCESSING)
+            .import()
+            .ok()?;
+        let model_dir = path.parent().unwrap_or(Path::new(""));
+        let (materials, textures) = load_materials(&scene, model_dir, overrides);
+
+        let triangles = file.read(materials.first()?.vertex_colors)?;
+        let bounds = bounds_of(&triangles.vertices);
+        let mut meshes = Meshes::default();
+        let mesh = MeshData {
+            triangles,
+            material: 0,
+            has_uvs: file.has_uvs(),
+        };
+        meshes.add(mesh, 0..1).ok()?;
+        let geometry = Geometry {
+            meshes,
+            instances: vec![Instance::UNMOVED],
+            instance_centers: vec![Vec3::from(bounds.center())],
+            bounds,
+            animation: None,
+        };
+        Some(Self::new(geometry, materials, textures, &scene))
+    }
+
+    pub fn load_with_assimp(
+        path: &Path,
+        overrides: TextureOverrides,
+    ) -> Result<Self, Box<dyn Error>> {
+        let scene = Importer::new()
+            .import_file_with(path.as_os_str(), |b| b.with_post_process(POST_PROCESSING))?;
         let model_dir = path.parent().unwrap_or(Path::new(""));
         let (materials, textures) = load_materials(&scene, model_dir, overrides);
         let uv_channel = diffuse_uv_channel(&scene);
+        let has_normal_map = materials
+            .iter()
+            .any(|material| textures[material.normal].image != TextureImage::flat_normal());
+        let scene = if has_normal_map {
+            scene.apply_postprocess(
+                PostProcessSteps::GEN_NORMALS | PostProcessSteps::CALC_TANGENT_SPACE,
+            )?
+        } else {
+            scene
+        };
 
         let geometry = if scene.num_animations() > 0 {
             match animated_geometry(&scene, uv_channel, &materials)? {
@@ -124,20 +149,33 @@ impl ModelData {
         } else {
             static_geometry(&scene, uv_channel, &materials)?
         };
-        if geometry.meshes.vertices.is_empty() {
+        if geometry.meshes.triangles.vertices.is_empty() {
             return Err(format!("No triangle meshes found in {}", path.display()).into());
         }
+        Ok(Self::new(geometry, materials, textures, &scene))
+    }
 
+    fn new(
+        geometry: Geometry,
+        materials: Vec<Material>,
+        textures: Vec<ModelTexture>,
+        scene: &Scene,
+    ) -> Self {
         let coordinate_system = scene.metadata().map_or(Mat4::IDENTITY, |metadata| {
             up_axis_conversion(
                 metadata.get_i32("UpAxis").unwrap_or(1),
                 metadata.get_i32("UpAxisSign").unwrap_or(1),
             )
         });
-
-        Ok(Self {
-            vertices: geometry.meshes.vertices,
-            indices: geometry.meshes.indices,
+        let Triangles {
+            vertices,
+            skins,
+            indices,
+        } = geometry.meshes.triangles;
+        Self {
+            vertices,
+            skins,
+            indices,
             instances: geometry.instances,
             instance_centers: geometry.instance_centers,
             batches: geometry.meshes.batches,
@@ -147,119 +185,156 @@ impl ModelData {
             coordinate_system,
             has_uvs: geometry.meshes.has_uvs,
             animation: geometry.animation,
-        })
+        }
     }
 }
 
+fn bounds_of(vertices: &[Vertex]) -> AABB {
+    let (min, max) = vertices
+        .par_iter()
+        .map(|vertex| Vec3::from(vertex.position))
+        .map(|position| (position, position))
+        .reduce(
+            || (Vec3::INFINITY, Vec3::NEG_INFINITY),
+            |a, b| (a.0.min(b.0), a.1.max(b.1)),
+        );
+    AABB::new(min.into(), max.into())
+}
+
 struct MeshData {
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
+    triangles: Triangles,
     material: usize,
     has_uvs: bool,
 }
 
 impl MeshData {
-    // None for points and lines
-    fn read(mesh: &Mesh, uv_channel: usize, materials: &[Material]) -> Option<Self> {
-        if !mesh.has_vertices() || !mesh.has_triangles() {
-            return None;
-        }
+    // None without triangles. The skins are for the mesh's original vertices.
+    fn read(
+        mesh: &Mesh,
+        uv_channel: usize,
+        materials: &[Material],
+        skins: Vec<Skin>,
+    ) -> Option<Self> {
         let indices: Vec<u32> = mesh.triangle_indices_iter().collect();
-        if indices.is_empty() {
+        let is_damaged = |&index: &u32| index as usize >= mesh.num_vertices();
+        if indices.is_empty() || indices.iter().any(is_damaged) {
             return None;
         }
 
         let material = mesh.material_index().min(materials.len() - 1);
         let vertex_colors = materials[material].vertex_colors;
+        let positions = mesh.vertices_raw();
         let normals = mesh.normals_raw_opt();
-        let tangents = mesh.tangents_raw_opt().zip(mesh.bitangents_raw_opt());
+        let tangents = mesh.tangents_raw_opt();
+        let bitangents = mesh.bitangents_raw_opt();
         let uvs = mesh.texture_coords_raw_opt(uv_channel);
         // Assimp fills in missing colors with black
         let colors = mesh
             .vertex_colors_raw_opt(0)
             .filter(|_| vertex_colors != VertexColors::Ignored)
             .filter(|colors| colors.iter().any(|c| c.r > 0.0 || c.g > 0.0 || c.b > 0.0));
-        let vertices = mesh
-            .vertices_raw()
-            .iter()
-            .enumerate()
-            .map(|(i, position)| {
-                let (tangent, bitangent) = tangents
-                    .map_or(([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), |(t, b)| {
-                        ([t[i].x, t[i].y, t[i].z], [b[i].x, b[i].y, b[i].z])
-                    });
-                Vertex {
-                    position: [position.x, position.y, position.z],
-                    uv: uvs.map_or([0.0, 0.0], |uv| [uv[i].x, uv[i].y]),
-                    normal: normals.map_or([0.0, 1.0, 0.0], |n| [n[i].x, n[i].y, n[i].z]),
-                    tangent,
-                    bitangent,
-                    bone_ids: [0; 4],
-                    bone_weights: [0.0; 4],
-                    color: colors.map_or([255; 4], |c| {
-                        pack_color([c[i].r, c[i].g, c[i].b, c[i].a], vertex_colors)
-                    }),
+
+        let vector = |v: &AiVector3D| Vec3::new(v.x, v.y, v.z);
+        let normal = |i: usize| normals.map_or(Vec3::ZERO, |normals| vector(&normals[i]));
+        let vertex = |i: usize, normal: Vec3| Vertex {
+            position: vector(&positions[i]).to_array(),
+            uv: uvs.map_or([0.0, 0.0], |uv| [uv[i].x, uv[i].y]),
+            normal: pack_direction(normal),
+            tangent: tangents.map_or(Vertex::PLAIN.tangent, |t| pack_direction(vector(&t[i]))),
+            bitangent: bitangents
+                .map_or(Vertex::PLAIN.bitangent, |b| pack_direction(vector(&b[i]))),
+            color: colors.map_or([255; 4], |c| {
+                pack_color([c[i].r, c[i].g, c[i].b, c[i].a], vertex_colors)
+            }),
+        };
+
+        let triangles = if indices.len() == positions.len() {
+            merge_vertices(indices.len() / 3, |range, merger| {
+                for triangle in &indices.as_chunks::<3>().0[range] {
+                    let corners = triangle.map(|index| index as usize);
+                    let mut normals = corners.map(normal);
+                    if is_flat(corners.map(|i| vector(&positions[i])), normals) {
+                        normals = [Vec3::ZERO; 3];
+                    }
+                    for (i, normal) in corners.into_iter().zip(normals) {
+                        merger.add(vertex(i, normal), skins.get(i).copied());
+                    }
                 }
-            })
-            .collect();
+                Some(())
+            })?
+        } else {
+            let vertices = (0..positions.len()).into_par_iter();
+            Triangles {
+                vertices: vertices.map(|i| vertex(i, normal(i))).collect(),
+                skins,
+                indices,
+            }
+        };
         Some(Self {
-            vertices,
-            indices,
+            triangles,
             material,
             has_uvs: uvs.is_some(),
         })
     }
+}
 
-    // Vertices without a bone follow their node
-    fn attach_bones(&mut self, mesh: &Mesh, skeleton: &mut Skeleton, node_index: usize) {
-        for bone in mesh.bones() {
-            let index = skeleton.bone_index(&bone.name(), bone.offset_matrix().into());
-            for weight in bone.weights_raw() {
-                if let Some(vertex) = self.vertices.get_mut(weight.mVertexId as usize) {
-                    vertex.add_bone(index, weight.mWeight);
+// Vertices without a bone follow their node
+fn read_skins(mesh: &Mesh, skeleton: &mut Skeleton, node_index: usize) -> Vec<Skin> {
+    let mut skins = vec![([0; 4], [0.0; 4]); mesh.num_vertices()];
+    for bone in mesh.bones() {
+        let index = skeleton.bone_index(&bone.name(), bone.offset_matrix().into());
+        for weight in bone.weights_raw() {
+            if let Some((bones, weights)) = skins.get_mut(weight.mVertexId as usize) {
+                // Replaces the weakest if all four slots are used
+                let slot = (0..4)
+                    .min_by(|&a, &b| f32::total_cmp(&weights[a], &weights[b]))
+                    .unwrap_or(0);
+                if weight.mWeight > weights[slot] {
+                    // Models with too many bones for this aren't animated
+                    bones[slot] = index as u16;
+                    weights[slot] = weight.mWeight;
                 }
             }
-        }
-        if self.vertices.iter().any(|v| v.bone_weights == [0.0; 4]) {
-            let node_bone = skeleton.node_bone_index(node_index);
-            for vertex in &mut self.vertices {
-                if vertex.bone_weights == [0.0; 4] {
-                    vertex.add_bone(node_bone, 1.0);
-                }
-            }
-        }
-        for vertex in &mut self.vertices {
-            let total: f32 = vertex.bone_weights.iter().sum();
-            vertex.bone_weights = vertex.bone_weights.map(|w| w / total);
         }
     }
+    if skins.iter().any(|(_, weights)| *weights == [0.0; 4]) {
+        let node_bone = skeleton.node_bone_index(node_index);
+        for (bones, weights) in &mut skins {
+            if *weights == [0.0; 4] {
+                bones[0] = node_bone as u16;
+                weights[0] = 1.0;
+            }
+        }
+    }
+    skins
+        .into_iter()
+        .map(|(bones, weights)| Skin::new(bones, weights))
+        .collect()
 }
 
 // Every mesh so far, joined into one set of buffers
 #[derive(Default)]
 struct Meshes {
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
+    triangles: Triangles,
     batches: Vec<MeshBatch>,
     has_uvs: bool,
 }
 
 impl Meshes {
-    // After its bones, which refer to vertices by their original index
-    fn add(
-        &mut self,
-        mut mesh: MeshData,
-        instance_range: Range<u32>,
-    ) -> Result<(), Box<dyn Error>> {
-        repair_normals(&mut mesh.vertices, &mut mesh.indices);
-
-        let first_index = u32::try_from(self.indices.len())?;
-        let base_vertex = i32::try_from(self.vertices.len())?;
-        self.vertices.extend(mesh.vertices);
-        self.indices.extend(mesh.indices);
+    fn add(&mut self, mesh: MeshData, instance_range: Range<u32>) -> Result<(), Box<dyn Error>> {
+        let all = &mut self.triangles;
+        let first_index = u32::try_from(all.indices.len())?;
+        let base_vertex = i32::try_from(all.vertices.len())?;
+        if all.vertices.is_empty() {
+            *all = mesh.triangles;
+        } else {
+            all.vertices.extend(mesh.triangles.vertices);
+            all.skins.extend(mesh.triangles.skins);
+            all.indices.extend(mesh.triangles.indices);
+        }
         self.has_uvs |= mesh.has_uvs;
         self.batches.push(MeshBatch {
-            index_range: first_index..u32::try_from(self.indices.len())?,
+            index_range: first_index..u32::try_from(all.indices.len())?,
             base_vertex,
             instance_range,
             material: mesh.material,
@@ -281,39 +356,6 @@ fn pack_color([r, g, b, a]: [f32; 4], vertex_colors: VertexColors) -> [u8; 4] {
     [to_srgb(r), to_srgb(g), to_srgb(b), a].map(|value| (value * 255.0).round() as u8)
 }
 
-// Some exporters write zeros for normals, mostly in STLs. Assimp's
-// FIND_INVALID_DATA would drop the whole mesh's normals over a single bad one.
-fn repair_normals(vertices: &mut Vec<Vertex>, indices: &mut [u32]) {
-    let usable = |normal: [f32; 3]| Vec3::from(normal).try_normalize().is_some();
-    let broken: Vec<bool> = vertices.iter().map(|v| !usable(v.normal)).collect();
-    if !broken.contains(&true) {
-        return;
-    }
-
-    for triangle in indices.as_chunks_mut::<3>().0 {
-        if !triangle.iter().any(|&index| broken[index as usize]) {
-            continue;
-        }
-        let [a, b, c] = triangle.map(|index| Vec3::from(vertices[index as usize].position));
-        // A triangle without an area isn't visible, so any direction will do
-        let normal = (b - a).cross(c - a).normalize_or(Vec3::Y).to_array();
-        for index in triangle {
-            let vertex = &mut vertices[*index as usize];
-            if !broken[*index as usize] || vertex.normal == normal {
-                continue;
-            }
-            if usable(vertex.normal) {
-                // Already repaired for a triangle facing another way
-                let copy = Vertex { normal, ..*vertex };
-                *index = vertices.len() as u32;
-                vertices.push(copy);
-            } else {
-                vertex.normal = normal;
-            }
-        }
-    }
-}
-
 fn static_geometry(
     scene: &Scene,
     uv_channel: usize,
@@ -324,7 +366,7 @@ fn static_geometry(
     for (scene_index, gpu_slot) in scene_to_gpu.iter_mut().enumerate() {
         let Some(mesh) = scene
             .mesh(scene_index)
-            .and_then(|mesh| MeshData::read(&mesh, uv_channel, materials))
+            .and_then(|mesh| MeshData::read(&mesh, uv_channel, materials, Vec::new()))
         else {
             continue;
         };
@@ -380,13 +422,13 @@ fn animated_geometry(
     let mut meshes = Meshes::default();
     for (node_index, node) in nodes.iter().enumerate() {
         for scene_index in node.mesh_indices_iter() {
-            let Some(mesh) = scene.mesh(scene_index) else {
+            let Some(mesh) = scene.mesh(scene_index).filter(Mesh::has_triangles) else {
                 continue;
             };
-            let Some(mut data) = MeshData::read(&mesh, uv_channel, materials) else {
+            let skins = read_skins(&mesh, &mut skeleton, node_index);
+            let Some(data) = MeshData::read(&mesh, uv_channel, materials, skins) else {
                 continue;
             };
-            data.attach_bones(&mesh, &mut skeleton, node_index);
             let instance = meshes.batches.len() as u32;
             meshes.add(data, instance..instance + 1)?;
         }
@@ -405,25 +447,24 @@ fn animated_geometry(
     skeleton.pose(None, &mut rest_pose);
     let mut bounds = AABB::empty();
     let mut instance_centers = Vec::with_capacity(meshes.batches.len());
+    let triangles = &meshes.triangles;
     for batch in &meshes.batches {
         let mut batch_bounds = AABB::empty();
         let range =
-            &meshes.indices[batch.index_range.start as usize..batch.index_range.end as usize];
+            &triangles.indices[batch.index_range.start as usize..batch.index_range.end as usize];
         for &index in range {
-            let vertex = &meshes.vertices[batch.base_vertex as usize + index as usize];
-            batch_bounds.expand_to_include_point(vertex.skinned_position(&rest_pose).into());
+            let vertex = batch.base_vertex as usize + index as usize;
+            let position = triangles.vertices[vertex].position;
+            let posed = triangles.skins[vertex].apply(position, &rest_pose);
+            batch_bounds.expand_to_include_point(posed.into());
         }
         bounds.expand_to_include_aabb(&batch_bounds);
         instance_centers.push(Vec3::from(batch_bounds.center()));
     }
 
-    let identity = Instance {
-        model: Mat4::IDENTITY.to_cols_array_2d(),
-        normal: Mat3::IDENTITY.to_cols_array_2d(),
-    };
     let animations = Animation::load_all(scene, &skeleton);
     Ok(Some(Geometry {
-        instances: vec![identity; meshes.batches.len()],
+        instances: vec![Instance::UNMOVED; meshes.batches.len()],
         instance_centers,
         meshes,
         bounds,
@@ -493,6 +534,7 @@ fn up_axis_conversion(axis: i32, sign: i32) -> Mat4 {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::vertex::NO_DIRECTION;
 
     pub const SPOT: &str = "tests/fixtures/spot";
 
@@ -534,72 +576,47 @@ pub mod tests {
         assert!(model.has_uvs);
         assert!(!model.bounds.is_empty());
 
-        for vertex in &model.vertices {
-            let length = glam::Vec3::from(vertex.normal).length();
-            assert!((length - 1.0).abs() < 1e-3, "normal length {length}");
+        // The file has none, so its corners can be shared
+        assert!(model.vertices.iter().all(|v| v.normal == NO_DIRECTION));
+        assert!(model.vertices.len() < model.indices.len() / 2);
+    }
+
+    #[test]
+    fn flat_normals_are_left_to_the_shader() {
+        for name in ["zero_normals.stl", "flat_normals.stl"] {
+            let path = Path::new("tests/fixtures/stl").join(name);
+            let model = ModelData::load(&path, TextureOverrides::default()).unwrap();
+            assert_valid_geometry(&model);
+            assert_eq!(model.indices.len(), 4 * 3);
+            assert_eq!(model.vertices.len(), 4, "{name}");
+            assert!(model.vertices.iter().all(|v| v.normal == NO_DIRECTION));
         }
     }
 
     #[test]
-    fn zeroed_normals_are_replaced() {
-        use glam::Vec3;
-        let model = ModelData::load(
-            Path::new("tests/fixtures/stl/zero_normals.stl"),
-            TextureOverrides::default(),
-        )
-        .unwrap();
-        assert_valid_geometry(&model);
-        assert_eq!(model.indices.len(), 4 * 3);
-
-        let inside = Vec3::splat(0.25);
-        for triangle in model.indices.as_chunks::<3>().0 {
-            let corners = triangle.map(|index| &model.vertices[index as usize]);
-            let [a, b, c] = corners.map(|vertex| Vec3::from(vertex.position));
-            let expected = (b - a).cross(c - a).normalize();
-            assert!(expected.dot(a - inside) > 0.0);
-            for vertex in corners {
-                let normal = Vec3::from(vertex.normal);
-                assert!(normal.abs_diff_eq(expected, 1e-6), "{normal} != {expected}");
-            }
-        }
-    }
-
-    #[test]
-    fn only_broken_normals_are_replaced() {
-        let vertex = |position, normal| Vertex {
-            position,
-            normal,
-            uv: [0.5, 0.25],
-            tangent: [1.0, 0.0, 0.0],
-            bitangent: [0.0, 0.0, 1.0],
-            bone_ids: [7, 0, 0, 0],
-            bone_weights: [1.0, 0.0, 0.0, 0.0],
-            color: [10, 20, 30, 255],
+    fn normal_maps_get_tangents() {
+        let overrides = TextureOverrides {
+            normal: Some(Path::new("tests/fixtures/spot/spot_texture.png")),
+            ..Default::default()
         };
-        let smooth = [0.6, 0.0, 0.8];
-        // Two triangles sharing an edge, and one without an area
-        let mut vertices = vec![
-            vertex([0.0, 0.0, 0.0], [0.0; 3]),
-            vertex([0.0, 1.0, 0.0], smooth),
-            vertex([-1.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0]),
-            vertex([0.0, 0.0, -1.0], smooth),
-            vertex([5.0, 5.0, 5.0], [0.0; 3]),
-        ];
-        let mut indices = vec![0, 1, 2, 0, 3, 1, 4, 4, 4];
-        repair_normals(&mut vertices, &mut indices);
+        let path = Path::new("tests/fixtures/spot/spot_triangulated.obj");
+        let model = ModelData::load(path, overrides).unwrap();
+        let has_tangent =
+            |v: &&Vertex| ![NO_DIRECTION, pack_direction(Vec3::X)].contains(&v.tangent);
+        let count = model.vertices.iter().filter(has_tangent).count();
+        assert!(count > model.vertices.len() / 2, "{count} tangents");
+    }
 
-        let normals: Vec<_> = indices
-            .iter()
-            .map(|&index| vertices[index as usize].normal)
-            .collect();
-        let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
-        assert_eq!(normals, [z, smooth, z, x, smooth, smooth, y, y, y]);
-        assert_eq!(vertices.len(), 6);
-        assert_eq!(indices, [0, 1, 2, 5, 3, 1, 4, 4, 4]);
-        assert_eq!(vertices[5].position, vertices[0].position);
-        assert_eq!(vertices[5].uv, vertices[0].uv);
-        assert_eq!(vertices[5].bone_ids, vertices[0].bone_ids);
-        assert_eq!(vertices[5].color, vertices[0].color);
+    #[test]
+    fn only_flat_normals_are_dropped() {
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::Y];
+        assert!(is_flat(corners, [Vec3::Z; 3]));
+        assert!(is_flat(corners, [Vec3::Z * 0.5; 3]));
+        assert!(!is_flat(corners, [Vec3::NEG_Z; 3]));
+        assert!(!is_flat(corners, [Vec3::ZERO; 3]));
+        // Fine meshes are almost flat
+        let almost = Vec3::new(0.01, 0.0, 1.0);
+        assert!(!is_flat(corners, [Vec3::Z, Vec3::Z, almost]));
     }
 
     #[test]
@@ -667,9 +684,13 @@ pub mod tests {
         assert!(!ply.vertices.iter().all(is_white));
     }
 
+    fn posed<'a>(model: &'a ModelData, bones: &'a [Mat4]) -> impl Iterator<Item = Vec3> + 'a {
+        let vertices = model.vertices.iter().zip(&model.skins);
+        vertices.map(|(vertex, skin)| skin.apply(vertex.position, bones))
+    }
+
     #[test]
     fn skinned_gltf_animates() {
-        use glam::Vec3;
         let model = ModelData::load(
             Path::new("tests/fixtures/gltf/skinned.gltf"),
             TextureOverrides::default(),
@@ -679,10 +700,7 @@ pub mod tests {
         let data = model.animation.as_ref().expect("model should be animated");
         let names: Vec<&str> = data.animations.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["bend", "wave"]);
-        for vertex in &model.vertices {
-            let total: f32 = vertex.bone_weights.iter().sum();
-            assert!((total - 1.0).abs() < 1e-5, "{:?}", vertex.bone_weights);
-        }
+        assert_eq!(model.skins.len(), model.vertices.len());
 
         let pose = |animation: Option<usize>| {
             let mut bones = Vec::new();
@@ -692,10 +710,8 @@ pub mod tests {
         };
         let rest = pose(None);
         let vertex_at = |position: Vec3| {
-            model
-                .vertices
-                .iter()
-                .find(|v| v.skinned_position(&rest).abs_diff_eq(position, 1e-4))
+            posed(&model, &rest)
+                .position(|vertex| vertex.abs_diff_eq(position, 1e-4))
                 .unwrap_or_else(|| panic!("no vertex at {position} in the rest pose"))
         };
         let bar_top = vertex_at(Vec3::new(0.1, 2.0, 0.0));
@@ -704,8 +720,8 @@ pub mod tests {
 
         // The elbow has turned 90 degrees about Z and the flag has risen by one
         let bend = pose(Some(0));
-        let check = |vertex: &Vertex, bones: &[Mat4], expected: Vec3| {
-            let actual = vertex.skinned_position(bones);
+        let check = |vertex: usize, bones: &[Mat4], expected: Vec3| {
+            let actual = posed(&model, bones).nth(vertex).unwrap();
             assert!(actual.abs_diff_eq(expected, 1e-4), "{actual} != {expected}");
         };
         check(bar_top, &bend, Vec3::new(-1.0, 1.1, 0.0));
@@ -721,7 +737,6 @@ pub mod tests {
 
     // Two parts 0.8 wide, centered at x = -1 and x = 1, that rise by one
     fn assert_two_parts_apart(name: &str) {
-        use glam::Vec3;
         let path = Path::new("tests/fixtures/gltf").join(name);
         let model = ModelData::load(&path, TextureOverrides::default()).unwrap();
         assert_valid_geometry(&model);
@@ -736,8 +751,8 @@ pub mod tests {
         data.skeleton.pose(None, &mut rest);
         data.skeleton
             .pose(Some((animation, animation.duration())), &mut end);
-        for vertex in &model.vertices {
-            let moved = vertex.skinned_position(&end) - vertex.skinned_position(&rest);
+        for (start, end) in posed(&model, &rest).zip(posed(&model, &end)) {
+            let moved = end - start;
             assert!(moved.abs_diff_eq(Vec3::Y, 1e-4), "{moved}");
         }
     }
@@ -755,7 +770,6 @@ pub mod tests {
     // A real-world rigged FBX (Quaternius, CC0)
     #[test]
     fn rigged_fbx_character_animates() {
-        use glam::Vec3;
         let model = ModelData::load(
             Path::new("tests/fixtures/character/character_animated.fbx"),
             TextureOverrides::default(),
@@ -771,10 +785,7 @@ pub mod tests {
         // Its meshes share one set of bones, with offsets that differ by rounding
         let bone_count = data.skeleton.bone_count();
         assert!(bone_count < 40, "{bone_count} bones");
-        for vertex in &model.vertices {
-            let total: f32 = vertex.bone_weights.iter().sum();
-            assert!((total - 1.0).abs() < 1e-4, "{:?}", vertex.bone_weights);
-        }
+        assert_eq!(model.skins.len(), model.vertices.len());
 
         let size = model
             .coordinate_system
@@ -788,14 +799,9 @@ pub mod tests {
         data.skeleton
             .pose(Some((walk, walk.duration() / 4.0)), &mut walking);
         let height = size.y;
-        let moved = model
-            .vertices
-            .iter()
-            .filter(|v| {
-                v.skinned_position(&rest)
-                    .distance(v.skinned_position(&walking))
-                    > height * 0.01
-            })
+        let moved = posed(&model, &rest)
+            .zip(posed(&model, &walking))
+            .filter(|(rest, walking)| rest.distance(*walking) > height * 0.01)
             .count();
         assert!(
             moved > model.vertices.len() / 10,
@@ -806,12 +812,13 @@ pub mod tests {
 
     #[test]
     fn static_models_have_no_animation() {
-        assert!(load("spot_triangulated.obj").animation.is_none());
+        let model = load("spot_triangulated.obj");
+        assert!(model.animation.is_none());
+        assert!(model.skins.is_empty());
     }
 
     #[test]
     fn up_axis_with_sign() {
-        use glam::Vec3;
         for (axis, sign, declared_up) in [
             (0, 1, Vec3::X),
             (0, -1, Vec3::NEG_X),

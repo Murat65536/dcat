@@ -1,0 +1,103 @@
+{
+  "asset": {
+    "version": "2.0"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0,
+        1
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "mesh": 0,
+      "translation": [
+        -1.2,
+        0,
+        0
+      ],
+      "rotation": [
+        0.189,
+        0.299,
+        0.061,
+        0.933
+      ]
+    },
+    {
+      "mesh": 0,
+      "translation": [
+        1.2,
+        0,
+        0
+      ],
+      "rotation": [
+        0.189,
+        0.299,
+        0.061,
+        0.933
+      ],
+      "scale": [
+        -1,
+        1,
+        1
+      ]
+    }
+  ],
+  "meshes": [
+    {
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0
+          },
+          "indices": 1
+        }
+      ]
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 6,
+      "type": "VEC3",
+      "min": [
+        -1,
+        -1.2,
+        -1
+      ],
+      "max": [
+        1,
+        1.2,
+        1
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5123,
+      "count": 24,
+      "type": "SCALAR"
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 72
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 72,
+      "byteLength": 48
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 120,
+      "uri": "data:application/octet-stream;base64,AACAPwAAAAAAAAAAAACAvwAAAAAAAAAAAAAAAJqZmT8AAAAAAAAAAJqZmb8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIC/AAACAAQAAgABAAQAAQADAAQAAwAAAAQAAgAAAAUAAQACAAUAAwABAAUAAAADAAUA"
+    }
+  ]
+}

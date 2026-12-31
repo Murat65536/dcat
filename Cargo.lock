@@ -562,6 +562,7 @@ dependencies = [
  "naga",
  "pollster",
  "profiling",
+ "rayon",
  "serde",
  "signal-hook 0.4.6",
  "spin_sleep",

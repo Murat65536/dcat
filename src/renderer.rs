@@ -3,15 +3,16 @@ use std::{error::Error, mem, sync::mpsc::channel};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use wgpu::{
-    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingType, BlendComponent, BlendFactor, BlendOperation, BlendState,
-    Buffer, BufferBindingType, BufferDescriptor, BufferUsages, Color, ColorTargetState,
-    ColorWrites, CommandEncoderDescriptor, CompareFunction, DepthBiasState, DepthStencilState,
-    Device, DeviceDescriptor, DeviceType, Extent3d, Features, FragmentState, Instance,
-    InstanceDescriptor, LoadOp, MapMode, MultisampleState, Operations, Origin3d, PipelineLayout,
-    PipelineLayoutDescriptor, PollType, PolygonMode, PowerPreference, PrimitiveState, Queue,
-    RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
-    RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions, SamplerBindingType,
+    Adapter, Backends, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
+    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingType, BlendComponent, BlendFactor,
+    BlendOperation, BlendState, Buffer, BufferBindingType, BufferDescriptor, BufferUsages, Color,
+    ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompareFunction, DepthBiasState,
+    DepthStencilState, Device, DeviceDescriptor, DeviceType, Extent3d, Features, FragmentState,
+    Instance, InstanceDescriptor, InstanceFlags, LoadOp, MapMode, MemoryHints, MultisampleState,
+    Operations, Origin3d, PipelineLayout, PipelineLayoutDescriptor, PollType, PolygonMode,
+    PowerPreference, PrimitiveState, Queue, RenderPassColorAttachment,
+    RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline,
+    RenderPipelineDescriptor, RequestAdapterError, RequestAdapterOptions, SamplerBindingType,
     ShaderModule, ShaderStages, StencilState, StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout,
     TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor, TextureDimension,
     TextureFormat, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
@@ -25,22 +26,25 @@ use crate::{
     animation::MAX_BONES,
     gpu_memory::{allocate, check_frame_size, padded_row_bytes},
     gpu_model::GpuModel,
-    model::{self, ModelData},
+    model::{Instance as ModelInstance, ModelData},
+    vertex::{Skin, Vertex},
 };
 
 // The shader applies gamma itself, so the target stores its output as is
 const COLOR_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 
-const VERTEX_ATTRIBUTES: [VertexAttribute; 8] = vertex_attr_array![
+const VERTEX_ATTRIBUTES: [VertexAttribute; 6] = vertex_attr_array![
     0 => Float32x3,
     1 => Float32x2,
-    2 => Float32x3,
-    3 => Float32x3,
-    4 => Float32x3,
-    12 => Uint32x4,
-    13 => Float32x4,
-    14 => Unorm8x4,
+    2 => Uint32,
+    3 => Uint32,
+    4 => Uint32,
+    12 => Unorm8x4,
+];
+const SKIN_ATTRIBUTES: [VertexAttribute; 2] = vertex_attr_array![
+    13 => Uint16x4,
+    14 => Unorm16x4,
 ];
 const INSTANCE_ATTRIBUTES: [VertexAttribute; 7] = vertex_attr_array![
     5 => Float32x4,
@@ -88,8 +92,6 @@ struct FrameUniforms {
     hemisphere_ground_color: [f32; 4],
     fill_light: [f32; 4],
     rim_light: [f32; 4],
-    animated: u32,
-    _padding: [u32; 3],
 }
 
 impl FrameUniforms {
@@ -110,20 +112,31 @@ impl FrameUniforms {
             hemisphere_ground_color: HEMISPHERE_GROUND_COLOR,
             fill_light: fill.extend(FILL_LIGHT_INTENSITY).to_array(),
             rim_light: rim.extend(RIM_LIGHT_INTENSITY).to_array(),
-            animated: u32::from(!params.bones.is_empty()),
-            _padding: [0; 3],
         }
     }
 }
 
-pub struct Renderer {
+// Everything that doesn't depend on the model, to set up while it loads
+pub struct Gpu {
     device: Device,
     queue: Queue,
-    targets: Targets,
-    opaque_pipeline: RenderPipeline,
-    blend_pipeline: RenderPipeline,
+    frame_layout: BindGroupLayout,
+    material_layout: BindGroupLayout,
+    pipeline_layout: PipelineLayout,
+    shader: ShaderModule,
+    pipelines: Pipelines,
+}
+
+struct Pipelines {
+    opaque: RenderPipeline,
+    blend: RenderPipeline,
     // None when the GPU can't draw lines
-    wireframe_pipeline: Option<RenderPipeline>,
+    wireframe: Option<RenderPipeline>,
+}
+
+pub struct Renderer {
+    gpu: Gpu,
+    targets: Targets,
     wireframe: bool,
     model: GpuModel,
     frame_buffer: Buffer,
@@ -141,14 +154,9 @@ struct Targets {
     padded_bytes_per_row: u32,
 }
 
-impl Renderer {
-    pub async fn new(model: &ModelData, width: u32, height: u32) -> Result<Self, Box<dyn Error>> {
-        let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
-        let adapter = instance
-            .request_adapter(&RequestAdapterOptions {
-                power_preference: PowerPreference::HighPerformance,
-                ..Default::default()
-            })
+impl Gpu {
+    pub async fn open() -> Result<Self, Box<dyn Error>> {
+        let adapter = find_adapter()
             .await
             // wgpu already tried a software renderer
             .map_err(|error| {
@@ -170,11 +178,11 @@ impl Renderer {
                 required_features: adapter.features() & Features::POLYGON_MODE_LINE,
                 // wgpu's defaults rule out large models
                 required_limits: adapter.limits(),
+                // Otherwise it starts by reserving a lot more than most models need
+                memory_hints: MemoryHints::MemoryUsage,
                 ..Default::default()
             })
             .await?;
-
-        let targets = Targets::new(&device, width, height)?;
 
         let frame_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Frame Bind Group Layout"),
@@ -204,24 +212,86 @@ impl Renderer {
         });
 
         let shader = device.create_shader_module(include_wgsl!("shader.wgsl"));
+        // Most models are still
+        let pipelines = Pipelines::new(&device, &pipeline_layout, &shader, false);
+
+        Ok(Self {
+            device,
+            queue,
+            frame_layout,
+            material_layout,
+            pipeline_layout,
+            shader,
+            pipelines,
+        })
+    }
+}
+
+// Starting OpenGL is slow, so it's only tried when nothing else has a real GPU
+async fn find_adapter() -> Result<Adapter, RequestAdapterError> {
+    match request_adapter(Backends::PRIMARY).await {
+        Ok(adapter) if adapter.get_info().device_type != DeviceType::Cpu => Ok(adapter),
+        _ => request_adapter(Backends::all()).await,
+    }
+}
+
+async fn request_adapter(backends: Backends) -> Result<Adapter, RequestAdapterError> {
+    let instance = Instance::new(InstanceDescriptor {
+        backends,
+        // dcat has no indirect draws, and preparing to check them takes a while
+        flags: InstanceFlags::default() - InstanceFlags::VALIDATION_INDIRECT_CALL,
+        ..InstanceDescriptor::new_without_display_handle()
+    });
+    instance
+        .request_adapter(&RequestAdapterOptions {
+            power_preference: PowerPreference::HighPerformance,
+            ..Default::default()
+        })
+        .await
+}
+
+impl Pipelines {
+    fn new(
+        device: &Device,
+        layout: &PipelineLayout,
+        shader: &ShaderModule,
+        animated: bool,
+    ) -> Self {
         let pipeline = |label, polygon_mode, depth_write| {
             create_pipeline(
-                &device,
-                &pipeline_layout,
-                &shader,
+                device,
+                layout,
+                shader,
+                animated,
                 label,
                 polygon_mode,
                 depth_write,
             )
         };
-        let opaque_pipeline = pipeline("Opaque Pipeline", PolygonMode::Fill, true);
-        let blend_pipeline = pipeline("Blend Pipeline", PolygonMode::Fill, false);
-        let wireframe_pipeline = device
-            .features()
-            .contains(Features::POLYGON_MODE_LINE)
-            .then(|| pipeline("Wireframe Pipeline", PolygonMode::Line, true));
+        Self {
+            opaque: pipeline("Opaque Pipeline", PolygonMode::Fill, true),
+            blend: pipeline("Blend Pipeline", PolygonMode::Fill, false),
+            wireframe: device
+                .features()
+                .contains(Features::POLYGON_MODE_LINE)
+                .then(|| pipeline("Wireframe Pipeline", PolygonMode::Line, true)),
+        }
+    }
+}
 
-        let gpu_model = GpuModel::new(&device, &queue, model, &material_layout)?;
+impl Renderer {
+    pub fn new(
+        mut gpu: Gpu,
+        model: &ModelData,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, Box<dyn Error>> {
+        let device = &gpu.device;
+        if !model.skins.is_empty() {
+            gpu.pipelines = Pipelines::new(device, &gpu.pipeline_layout, &gpu.shader, true);
+        }
+        let targets = Targets::new(device, width, height)?;
+        let gpu_model = GpuModel::new(device, &gpu.queue, model, &gpu.material_layout)?;
 
         let frame_buffer = device.create_buffer_init(&BufferInitDescriptor {
             label: Some("Frame Uniform Buffer"),
@@ -236,7 +306,7 @@ impl Renderer {
         });
         let frame_bind_group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Frame Bind Group"),
-            layout: &frame_layout,
+            layout: &gpu.frame_layout,
             entries: &[
                 BindGroupEntry {
                     binding: 0,
@@ -250,12 +320,8 @@ impl Renderer {
         });
 
         Ok(Self {
-            device,
-            queue,
+            gpu,
             targets,
-            opaque_pipeline,
-            blend_pipeline,
-            wireframe_pipeline,
             wireframe: false,
             model: gpu_model,
             frame_buffer,
@@ -266,14 +332,14 @@ impl Renderer {
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), Box<dyn Error>> {
         if (width, height) != (self.targets.width, self.targets.height) {
-            self.targets = Targets::new(&self.device, width, height)?;
+            self.targets = Targets::new(&self.gpu.device, width, height)?;
         }
         Ok(())
     }
 
     // Stays filled if the GPU can't draw lines
     pub fn toggle_wireframe(&mut self) {
-        self.wireframe = !self.wireframe && self.wireframe_pipeline.is_some();
+        self.wireframe = !self.wireframe && self.gpu.pipelines.wireframe.is_some();
     }
 
     pub fn wireframe(&self) -> bool {
@@ -289,20 +355,23 @@ impl Renderer {
         {
             profiling::scope!("GPU submit");
             let uniforms = FrameUniforms::new(params, !self.model.has_uvs());
-            self.queue
+            self.gpu
+                .queue
                 .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniforms));
             if !params.bones.is_empty() {
                 let bones = &params.bones[..params.bones.len().min(MAX_BONES)];
-                self.queue
+                self.gpu
+                    .queue
                     .write_buffer(&self.bone_buffer, 0, bytemuck::cast_slice(bones));
             }
 
-            let opaque_pipeline = match (&self.wireframe_pipeline, self.wireframe) {
+            let opaque_pipeline = match (&self.gpu.pipelines.wireframe, self.wireframe) {
                 (Some(wireframe), true) => wireframe,
-                _ => &self.opaque_pipeline,
+                _ => &self.gpu.pipelines.opaque,
             };
 
             let mut command_encoder = self
+                .gpu
                 .device
                 .create_command_encoder(&CommandEncoderDescriptor::default());
             {
@@ -331,9 +400,9 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 render_pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                let blend_pipeline = match (&self.wireframe_pipeline, self.wireframe) {
+                let blend_pipeline = match (&self.gpu.pipelines.wireframe, self.wireframe) {
                     (Some(wireframe), true) => wireframe,
-                    _ => &self.blend_pipeline,
+                    _ => &self.gpu.pipelines.blend,
                 };
                 self.model.draw(
                     &mut render_pass,
@@ -365,7 +434,7 @@ impl Renderer {
                     depth_or_array_layers: 1,
                 },
             );
-            self.queue.submit(Some(command_encoder.finish()));
+            self.gpu.queue.submit(Some(command_encoder.finish()));
         }
 
         let buffer_slice = targets.output_staging_buffer.slice(..);
@@ -373,7 +442,7 @@ impl Renderer {
             profiling::scope!("GPU wait");
             let (sender, receiver) = channel();
             buffer_slice.map_async(MapMode::Read, move |r| sender.send(r).unwrap());
-            self.device.poll(PollType::wait_indefinitely())?;
+            self.gpu.device.poll(PollType::wait_indefinitely())?;
             receiver.recv()??;
         }
         {
@@ -422,6 +491,7 @@ fn create_pipeline(
     device: &Device,
     layout: &PipelineLayout,
     shader: &ShaderModule,
+    animated: bool,
     label: &str,
     polygon_mode: PolygonMode,
     depth_write: bool,
@@ -431,18 +501,23 @@ fn create_pipeline(
         layout: Some(layout),
         vertex: VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(if animated { "vs_animated" } else { "vs_main" }),
             compilation_options: Default::default(),
             buffers: &[
                 Some(VertexBufferLayout {
-                    array_stride: mem::size_of::<model::Vertex>() as u64,
+                    array_stride: mem::size_of::<Vertex>() as u64,
                     step_mode: VertexStepMode::Vertex,
                     attributes: &VERTEX_ATTRIBUTES,
                 }),
                 Some(VertexBufferLayout {
-                    array_stride: mem::size_of::<model::Instance>() as u64,
+                    array_stride: mem::size_of::<ModelInstance>() as u64,
                     step_mode: VertexStepMode::Instance,
                     attributes: &INSTANCE_ATTRIBUTES,
+                }),
+                animated.then_some(VertexBufferLayout {
+                    array_stride: mem::size_of::<Skin>() as u64,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: &SKIN_ATTRIBUTES,
                 }),
             ],
         },
@@ -552,7 +627,7 @@ mod tests {
     // WGSL layouts the Rust uniform structs must match
     #[test]
     fn uniform_sizes_match_shader() {
-        assert_eq!(mem::size_of::<FrameUniforms>(), 240);
+        assert_eq!(mem::size_of::<FrameUniforms>(), 224);
     }
 
     #[test]

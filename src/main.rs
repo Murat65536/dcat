@@ -19,11 +19,13 @@ pub mod input;
 pub mod keys;
 pub mod material;
 pub mod model;
+pub mod plain_file;
 pub mod profile;
 pub mod renderer;
 pub mod scene;
 pub mod still;
 pub mod texture;
+pub mod vertex;
 
 fn main() -> ExitCode {
     let args = Args::parse();
