@@ -32,7 +32,7 @@ use crate::{
 const COLOR_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 
-const VERTEX_ATTRIBUTES: [VertexAttribute; 7] = vertex_attr_array![
+const VERTEX_ATTRIBUTES: [VertexAttribute; 8] = vertex_attr_array![
     0 => Float32x3,
     1 => Float32x2,
     2 => Float32x3,
@@ -40,6 +40,7 @@ const VERTEX_ATTRIBUTES: [VertexAttribute; 7] = vertex_attr_array![
     4 => Float32x3,
     12 => Uint32x4,
     13 => Float32x4,
+    14 => Unorm8x4,
 ];
 const INSTANCE_ATTRIBUTES: [VertexAttribute; 7] = vertex_attr_array![
     5 => Float32x4,

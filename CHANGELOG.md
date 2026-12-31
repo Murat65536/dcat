@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Vertex colors, so colored scans no longer show up grey.
+
 ## v1.8.0
 
 ### Added

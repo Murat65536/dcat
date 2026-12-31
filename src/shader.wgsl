@@ -43,6 +43,7 @@ struct VertexInput {
     @location(4) bitangent: vec3<f32>,
     @location(12) bone_ids: vec4<u32>,
     @location(13) bone_weights: vec4<f32>,
+    @location(14) color: vec4<f32>,
 }
 
 struct InstanceInput {
@@ -62,6 +63,12 @@ struct VertexOutput {
     @location(2) world_tangent: vec3<f32>,
     @location(3) world_bitangent: vec3<f32>,
     @location(4) world_position: vec3<f32>,
+    @location(5) color: vec4<f32>,
+}
+
+fn decode_srgb(color: vec3<f32>) -> vec3<f32> {
+    let curve = pow((color + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(curve, color / 12.92, color <= vec3<f32>(0.04045));
 }
 
 fn upper_3x3(m: mat4x4<f32>) -> mat3x3<f32> {
@@ -109,6 +116,7 @@ fn vs_main(vertex: VertexInput, instance: InstanceInput) -> VertexOutput {
     out.world_bitangent =
         frame_rotation * (instance_rotation * (skin_rotation * vertex.bitangent));
     out.world_position = world_position.xyz;
+    out.color = vec4<f32>(decode_srgb(vertex.color.rgb), vertex.color.a);
     return out;
 }
 
@@ -147,7 +155,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let normal_sample = textureSample(normal_texture, texture_sampler, in.uv).rgb;
 
     var diffuse_color = select(planar_color, projected_color, frame.use_triplanar_mapping != 0u);
-    diffuse_color *= material.base_color;
+    diffuse_color *= material.base_color * in.color;
     let sampled_alpha = diffuse_color.a;
 
     if material.alpha_mode == 0u {

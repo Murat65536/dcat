@@ -32,6 +32,8 @@ pub struct Vertex {
     pub bitangent: [f32; 3],
     pub bone_ids: [u32; 4],
     pub bone_weights: [f32; 4],
+    // In sRGB, with a linear alpha
+    pub color: [u8; 4],
 }
 
 impl Vertex {
@@ -80,12 +82,21 @@ pub enum AlphaMode {
     Blend,
 }
 
+// How to read a file's vertex colors
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VertexColors {
+    Ignored,
+    Srgb,
+    Linear,
+}
+
 pub struct Material {
     pub base_color: [f32; 4],
     pub alpha_mode: AlphaMode,
     pub alpha_cutoff: f32,
     pub specular_strength: f32,
     pub shininess: f32,
+    pub vertex_colors: VertexColors,
     // Indices into ModelData::textures
     pub diffuse: usize,
     pub normal: usize,
@@ -99,6 +110,7 @@ impl Default for Material {
             alpha_cutoff: 0.5,
             specular_strength: 0.0,
             shininess: 32.0,
+            vertex_colors: VertexColors::Srgb,
             diffuse: 0,
             normal: 0,
         }
@@ -172,12 +184,12 @@ impl ModelData {
         let uv_channel = diffuse_uv_channel(&scene);
 
         let geometry = if scene.num_animations() > 0 {
-            match animated_geometry(&scene, uv_channel, materials.len())? {
+            match animated_geometry(&scene, uv_channel, &materials)? {
                 Some(geometry) => geometry,
-                None => static_geometry(&scene, uv_channel, materials.len())?,
+                None => static_geometry(&scene, uv_channel, &materials)?,
             }
         } else {
-            static_geometry(&scene, uv_channel, materials.len())?
+            static_geometry(&scene, uv_channel, &materials)?
         };
         if geometry.vertices.is_empty() {
             return Err(format!("No triangle meshes found in {}", path.display()).into());
@@ -207,7 +219,11 @@ impl ModelData {
 }
 
 // None for points and lines
-fn mesh_vertices(mesh: &Mesh, uv_channel: usize) -> Option<(Vec<Vertex>, Vec<u32>, bool)> {
+fn mesh_vertices(
+    mesh: &Mesh,
+    uv_channel: usize,
+    vertex_colors: VertexColors,
+) -> Option<(Vec<Vertex>, Vec<u32>, bool)> {
     if !mesh.has_vertices() || !mesh.has_triangles() {
         return None;
     }
@@ -219,6 +235,11 @@ fn mesh_vertices(mesh: &Mesh, uv_channel: usize) -> Option<(Vec<Vertex>, Vec<u32
     let normals = mesh.normals_raw_opt();
     let tangents = mesh.tangents_raw_opt().zip(mesh.bitangents_raw_opt());
     let uvs = mesh.texture_coords_raw_opt(uv_channel);
+    // Assimp fills in missing colors with black
+    let colors = mesh
+        .vertex_colors_raw_opt(0)
+        .filter(|_| vertex_colors != VertexColors::Ignored)
+        .filter(|colors| colors.iter().any(|c| c.r > 0.0 || c.g > 0.0 || c.b > 0.0));
     let vertices = mesh
         .vertices_raw()
         .iter()
@@ -236,10 +257,26 @@ fn mesh_vertices(mesh: &Mesh, uv_channel: usize) -> Option<(Vec<Vertex>, Vec<u32
                 bitangent,
                 bone_ids: [0; 4],
                 bone_weights: [0.0; 4],
+                color: colors.map_or([255; 4], |c| {
+                    pack_color([c[i].r, c[i].g, c[i].b, c[i].a], vertex_colors)
+                }),
             }
         })
         .collect();
     Some((vertices, indices, uvs.is_some()))
+}
+
+fn pack_color([r, g, b, a]: [f32; 4], vertex_colors: VertexColors) -> [u8; 4] {
+    let to_srgb = |value: f32| {
+        if vertex_colors != VertexColors::Linear {
+            value
+        } else if value <= 0.0031308 {
+            value * 12.92
+        } else {
+            1.055 * value.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    [to_srgb(r), to_srgb(g), to_srgb(b), a].map(|value| (value * 255.0).round() as u8)
 }
 
 // Some exporters write zeros for normals, mostly in STLs. Assimp's
@@ -278,7 +315,7 @@ fn repair_normals(vertices: &mut Vec<Vertex>, indices: &mut [u32]) {
 fn static_geometry(
     scene: &Scene,
     uv_channel: usize,
-    material_count: usize,
+    materials: &[Material],
 ) -> Result<Geometry, Box<dyn Error>> {
     let mut vertices = Vec::<Vertex>::new();
     let mut indices = Vec::<u32>::new();
@@ -290,8 +327,9 @@ fn static_geometry(
         let Some(mesh) = scene.mesh(scene_index) else {
             continue;
         };
+        let material = mesh.material_index().min(materials.len() - 1);
         let Some((mut mesh_vertices, mut mesh_indices, mesh_has_uvs)) =
-            mesh_vertices(&mesh, uv_channel)
+            mesh_vertices(&mesh, uv_channel, materials[material].vertex_colors)
         else {
             continue;
         };
@@ -308,7 +346,7 @@ fn static_geometry(
             index_range: first_index..u32::try_from(indices.len())?,
             base_vertex,
             instance_range: 0..0,
-            material: mesh.material_index().min(material_count - 1),
+            material,
         });
     }
 
@@ -354,7 +392,7 @@ fn static_geometry(
 fn animated_geometry(
     scene: &Scene,
     uv_channel: usize,
-    material_count: usize,
+    materials: &[Material],
 ) -> Result<Option<Geometry>, Box<dyn Error>> {
     let Some(root) = scene.root_node() else {
         return Ok(None);
@@ -370,8 +408,9 @@ fn animated_geometry(
             let Some(mesh) = scene.mesh(scene_index) else {
                 continue;
             };
+            let material = mesh.material_index().min(materials.len() - 1);
             let Some((mut mesh_vertices, mut mesh_indices, mesh_has_uvs)) =
-                mesh_vertices(&mesh, uv_channel)
+                mesh_vertices(&mesh, uv_channel, materials[material].vertex_colors)
             else {
                 continue;
             };
@@ -408,7 +447,7 @@ fn animated_geometry(
                 index_range: first_index..u32::try_from(indices.len())?,
                 base_vertex,
                 instance_range: batches.len() as u32..batches.len() as u32 + 1,
-                material: mesh.material_index().min(material_count - 1),
+                material,
             });
         }
     }
@@ -542,7 +581,8 @@ fn load_materials(
 
     let mut materials: Vec<Material> = scene
         .materials()
-        .map(|material| {
+        .enumerate()
+        .map(|(index, material)| {
             let diffuse = override_source(overrides.diffuse).or_else(|| {
                 texture_source(&material, &[TextureType::Diffuse, TextureType::BaseColor])
             });
@@ -559,6 +599,23 @@ fn load_materials(
             };
             if has_opacity_texture && result.alpha_mode == AlphaMode::Opaque {
                 result.alpha_mode = texture_alpha_mode(&textures.textures[result.diffuse].image);
+            }
+
+            // Only glTF says to multiply the two. Elsewhere the colors are often a
+            // copy of the texture, or data for a game.
+            let textured =
+                textures.textures[result.diffuse].image != TextureImage::default_diffuse();
+            if textured && result.vertex_colors == VertexColors::Srgb {
+                result.vertex_colors = VertexColors::Ignored;
+            }
+            // The grey that Assimp gives files without materials would darken them
+            if result.vertex_colors != VertexColors::Ignored
+                && matches!(material.name().as_str(), "" | "DefaultMaterial")
+                && scene
+                    .meshes()
+                    .any(|mesh| mesh.material_index() == index && mesh.has_vertex_colors(0))
+            {
+                result.base_color = [1.0; 4];
             }
             result
         })
@@ -607,12 +664,14 @@ fn material_properties(material: &SceneMaterial) -> Material {
     // Not multiplied, as glTF's opacity is its base color's alpha again
     result.base_color[3] = result.base_color[3].min(opacity);
 
-    result.alpha_mode = match material
+    let gltf_alpha_mode = material
         .get_string_property_str("$mat.gltf.alphaMode")
         .ok()
-        .flatten()
-        .as_deref()
-    {
+        .flatten();
+    if gltf_alpha_mode.is_some() {
+        result.vertex_colors = VertexColors::Linear;
+    }
+    result.alpha_mode = match gltf_alpha_mode.as_deref() {
         Some("MASK") => AlphaMode::Mask,
         Some("BLEND") => AlphaMode::Blend,
         // glTF ignores alpha unless the material asks for it
@@ -902,6 +961,7 @@ mod tests {
             bitangent: [0.0, 0.0, 1.0],
             bone_ids: [7, 0, 0, 0],
             bone_weights: [1.0, 0.0, 0.0, 0.0],
+            color: [10, 20, 30, 255],
         };
         let smooth = [0.6, 0.0, 0.8];
         // Two triangles sharing an edge, and one without an area
@@ -926,6 +986,7 @@ mod tests {
         assert_eq!(vertices[5].position, vertices[0].position);
         assert_eq!(vertices[5].uv, vertices[0].uv);
         assert_eq!(vertices[5].bone_ids, vertices[0].bone_ids);
+        assert_eq!(vertices[5].color, vertices[0].color);
     }
 
     #[test]
@@ -1065,6 +1126,64 @@ mod tests {
         let texture = &model.textures[cutout.diffuse].image;
         assert_eq!((texture.width, texture.height), (2, 2));
         assert_eq!(texture.pixels[..8], [255, 255, 255, 0, 255, 255, 255, 255]);
+    }
+
+    fn load_colored(name: &str, overrides: TextureOverrides) -> ModelData {
+        let path = Path::new("tests/fixtures/colored").join(name);
+        ModelData::load(&path, overrides).unwrap()
+    }
+
+    #[test]
+    fn vertex_colors_are_kept() {
+        let model = load_colored("cube.ply", TextureOverrides::default());
+        assert_eq!(model.materials[0].base_color, [1.0; 4]);
+        for vertex in &model.vertices {
+            let [r, g, b] = vertex.position.map(|p| if p > 0.0 { 230 } else { 60 });
+            assert_eq!(vertex.color, [r, g, b, 255]);
+        }
+    }
+
+    #[test]
+    fn gltf_vertex_colors_are_linear() {
+        let model = load_colored("linear.gltf", TextureOverrides::default());
+        let mut colors: Vec<_> = model.vertices.iter().map(|v| v.color).collect();
+        colors.sort();
+        assert_eq!(
+            colors,
+            [[0, 0, 0, 255], [188, 188, 188, 128], [255, 137, 13, 255]]
+        );
+    }
+
+    #[test]
+    fn missing_vertex_colors_are_not_black() {
+        let model = load_colored("partly.obj", TextureOverrides::default());
+        assert_eq!(model.materials[0].base_color, [1.0; 4]);
+        let colors = |batch: usize| {
+            let start = model.batches[batch].base_vertex as usize;
+            model.vertices[start..start + 3].iter().map(|v| v.color)
+        };
+        assert!(colors(0).eq([[255, 128, 0, 255]; 3]));
+        assert!(colors(1).eq([[255; 4]; 3]));
+    }
+
+    #[test]
+    fn textures_replace_vertex_colors_except_in_gltf() {
+        let overrides = TextureOverrides {
+            diffuse: Some(Path::new("tests/fixtures/obj/opacity.png")),
+            normal: None,
+        };
+        let is_white = |vertex: &Vertex| vertex.color == [255; 4];
+        let ply = load_colored("cube.ply", overrides);
+        assert!(ply.vertices.iter().all(is_white));
+        let gltf = load_colored("linear.gltf", overrides);
+        assert!(!gltf.vertices.iter().any(is_white));
+
+        let missing = TextureOverrides {
+            diffuse: Some(Path::new("missing.png")),
+            normal: None,
+        };
+        let ply = load_colored("cube.ply", missing);
+        assert!(!ply.vertices.iter().all(is_white));
     }
 
     #[test]

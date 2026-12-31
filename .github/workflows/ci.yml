@@ -41,11 +41,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-directories: ${{ env.ASSET_IMPORTER_CACHE_DIR }}
-      - name: Install zlib
+      - name: Install zlib and a software renderer
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev mesa-vulkan-drivers
       - run: cargo clippy --all-targets -- -D warnings
       - name: Clippy with Tracy
         if: runner.os == 'Linux'
         run: cargo clippy --all-targets --features tracy -- -D warnings
       - run: cargo test
+      - name: Compare renders
+        if: runner.os == 'Linux'
+        run: cargo test --test images -- --ignored
